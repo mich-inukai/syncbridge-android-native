@@ -13,6 +13,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -61,9 +62,11 @@ import androidx.core.content.ContextCompat
 import com.syncbridge.nativeapp.protocol.DeviceRole
 import com.syncbridge.nativeapp.protocol.DiffStatus
 import com.syncbridge.nativeapp.protocol.LogLevel
+import com.syncbridge.nativeapp.protocol.PeerTransport
 import com.syncbridge.nativeapp.protocol.SyncScope
 import com.syncbridge.nativeapp.sync.SyncBridgeEngine
 import com.syncbridge.nativeapp.sync.SyncUiState
+import com.syncbridge.nativeapp.ui.TransferStatsCard
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -176,7 +179,7 @@ private fun SyncBridgeNativeApp(engine: SyncBridgeEngine) {
                             color = Color(0xFF0F172A)
                         )
                         Text(
-                            text = "SAF + FileChannel + DirectBuffer + 4並列レーン",
+                            text = "P2P直接LAN + POSIX/SAF高速I/O + DirectBuffer + 4並列レーン",
                             fontSize = 11.sp,
                             color = Color(0xFF64748B)
                         )
@@ -186,12 +189,24 @@ private fun SyncBridgeNativeApp(engine: SyncBridgeEngine) {
                             Text("接続解除", fontSize = 12.sp)
                         }
                     } else {
-                        Text(
-                            text = if (state.wsConnected) "● オンライン" else "○ 未接続",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = if (state.wsConnected) Color(0xFF059669) else Color(0xFFD97706)
-                        )
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(
+                                text = if (state.p2pActive) "● P2P LAN待機中" else "○ P2P起動中",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (state.p2pActive) Color(0xFF059669) else Color(0xFF64748B)
+                            )
+                            Text(
+                                text = if (state.relayEnabled) {
+                                    if (state.wsConnected) "● 中継オン (オプション)" else "○ 中継未接続"
+                                } else {
+                                    "● 中継サーバー不要"
+                                },
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (state.relayEnabled && state.wsConnected) Color(0xFF2563EB) else Color(0xFF64748B)
+                            )
+                        }
                     }
                 }
                 TabRow(selectedTabIndex = selectedTab) {
@@ -226,6 +241,7 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
     val context = LocalContext.current
     var serverUrlInput by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
     var deviceNameInput by remember(state.deviceName) { mutableStateOf(state.deviceName) }
+    var manualCoupleInput by remember { mutableStateOf("") }
 
     val folderPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -254,11 +270,19 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
                 state = state,
                 onRequestBatteryExemption = {
                     context.startActivity(engine.createBatteryExemptionIntent())
+                },
+                onRequestAllFilesAccess = {
+                    context.startActivity(engine.createAllFilesAccessIntent())
                 }
             )
         }
 
-        // Section 1: Pair & Device Setup
+        // Unified Dual-Axis Transfer / Read / Write / Cumulative Bytes Graph
+        item {
+            TransferStatsCard(state)
+        }
+
+        // Section 1: Pair & Device Setup (Pure P2P LAN by default, optional Relay)
         item {
             Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
                 Column(
@@ -270,21 +294,27 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("1. 端末の検出と接続", fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        if (state.wsConnected && state.sessionId == null) {
-                            TextButton(onClick = { engine.refreshDiscovery() }) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("1. P2P 端末探索と接続", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(
+                                text = if (state.p2pAddress.isNotEmpty()) {
+                                    "LAN直接探索: ${state.p2pAddress}"
+                                } else {
+                                    "LAN P2P探索を起動中..."
+                                },
+                                fontSize = 11.sp,
+                                color = Color(0xFF059669)
+                            )
+                        }
+                        if (state.sessionId == null) {
+                            OutlinedButton(
+                                onClick = { engine.refreshDiscovery() },
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
                                 Text("再検索", fontSize = 12.sp)
                             }
                         }
                     }
-
-                    OutlinedTextField(
-                        value = serverUrlInput,
-                        onValueChange = { serverUrlInput = it },
-                        label = { Text("中継サーバーURL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
 
                     OutlinedTextField(
                         value = deviceNameInput,
@@ -313,11 +343,14 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
                         Button(
                             onClick = {
                                 engine.updateConfig(serverUrlInput, deviceNameInput, state.role)
-                                engine.connect()
+                                if (state.relayEnabled) {
+                                    engine.connect(silentIfOffline = false)
+                                }
+                                engine.refreshDiscovery()
                             },
                             modifier = Modifier.weight(1f)
                         ) {
-                            Text(if (state.wsConnected) "設定反映・再接続" else "サーバー接続")
+                            Text("設定反映・P2P再検索")
                         }
                         if (state.sessionId != null) {
                             OutlinedButton(onClick = { engine.swapRoles() }) {
@@ -326,72 +359,347 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
                         }
                     }
 
-                    state.pairError?.let {
-                        Text(it, color = Color(0xFFDC2626), fontSize = 12.sp)
-                    }
+                    OptionSwitchRow(
+                        label = "中継サーバーを使用 (Web版 / 別ネットワーク接続時のみ)",
+                        checked = state.relayEnabled,
+                        enabled = !state.isBusy,
+                        onCheckedChange = { engine.setRelayEnabled(it) }
+                    )
 
-                    if (state.partnerPeer != null) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFFECFDF5), RoundedCornerShape(8.dp))
-                                .padding(10.dp)
+                    if (state.relayEnabled) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                "接続先: ${state.partnerPeer.deviceName} (${state.partnerPeer.role.wireValue})",
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color(0xFF065F46),
-                                fontSize = 13.sp
+                            OutlinedTextField(
+                                value = serverUrlInput,
+                                onValueChange = { serverUrlInput = it },
+                                label = { Text("中継サーバーURL") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
                             )
-                            Text(
-                                "フォルダ: ${state.partnerPeer.folderName ?: "未選択"} (${state.partnerPeer.fileCount ?: 0}件)",
-                                color = Color(0xFF047857),
-                                fontSize = 12.sp
-                            )
-                        }
-                    } else if (state.discoveredPeers.isNotEmpty()) {
-                        HorizontalDivider()
-                        Text("検出された端末", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        for (peer in state.discoveredPeers) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 4.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                            OutlinedButton(
+                                onClick = {
+                                    engine.updateConfig(serverUrlInput, deviceNameInput, state.role)
+                                    engine.connect(silentIfOffline = false)
+                                }
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(peer.deviceName, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                                    Text(
-                                        "${peer.role.wireValue} · ${peer.folderName ?: "未選択"}",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFF64748B)
-                                    )
-                                }
-                                Button(
-                                    onClick = { engine.requestPair(peer.id) },
-                                    enabled = !peer.busy
-                                ) {
-                                    Text(if (peer.busy) "接続中" else "接続", fontSize = 12.sp)
-                                }
+                                Text(if (state.wsConnected) "再接続" else "接続", fontSize = 12.sp)
                             }
                         }
                     }
 
-                    if (state.coupledDevices.isNotEmpty() && state.sessionId == null) {
-                        HorizontalDivider()
-                        Text("自動接続登録済みペア", fontSize = 11.sp, color = Color(0xFF64748B))
-                        for (c in state.coupledDevices.take(3)) {
+                    state.pairError?.let {
+                        Text(it, color = Color(0xFFDC2626), fontSize = 12.sp)
+                    }
+
+                    if (state.outgoingTargetName != null && state.sessionId == null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFFEFF6FF), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "「${state.outgoingTargetName}」の承認待ち...",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF1D4ED8),
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { engine.cancelOutgoingPair() }) {
+                                Text("中止", fontSize = 12.sp, color = Color(0xFFDC2626))
+                            }
+                        }
+                    }
+
+                    if (state.partnerPeer != null) {
+                        val selfNameTrimmed = state.deviceName.trim()
+                        val partnerNameTrimmed = state.partnerPeer.deviceName.trim()
+                        val isCoupled = state.coupledDevices.any {
+                            it.selfDeviceName == selfNameTrimmed && it.partnerDeviceName == partnerNameTrimmed
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFFECFDF5), RoundedCornerShape(8.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text("${c.selfDeviceName} ↔ ${c.partnerDeviceName}", fontSize = 12.sp)
-                                TextButton(onClick = {
-                                    engine.removeCoupledDevice(c.selfDeviceName, c.partnerDeviceName)
-                                }) {
-                                    Text("解除", fontSize = 11.sp)
+                                Text(
+                                    "接続先: ${state.partnerPeer.deviceName} (${state.partnerPeer.role.wireValue})",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF065F46),
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    state.transportMode?.labelJa ?: "接続中",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF047857)
+                                )
+                            }
+                            Text(
+                                "フォルダ: ${state.partnerPeer.folderName ?: "未選択"} (${state.partnerPeer.fileCount ?: 0}件)",
+                                color = Color(0xFF047857),
+                                fontSize = 12.sp
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                if (isCoupled) {
+                                    TextButton(onClick = {
+                                        engine.removeCoupledDevice(selfNameTrimmed, partnerNameTrimmed)
+                                    }) {
+                                        Text("カップリング済（解除）", fontSize = 11.sp, color = Color(0xFF047857))
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { engine.coupleDevice(partnerNameTrimmed) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("カップリング登録", fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        HorizontalDivider()
+                        Text(
+                            "検出された端末 (${state.discoveredPeers.size}台)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (state.discoveredPeers.isEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = if (state.relayEnabled) {
+                                        "同じWi-FiのP2P端末・中継サーバー上の端末を自動探索しています..."
+                                    } else {
+                                        "同じWi-FiのP2P端末を自動探索しています（中継サーバー不要）..."
+                                    },
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF475569)
+                                )
+                                Text(
+                                    "相手端末でも SyncBridge ネイティブアプリを起動すると自動で一覧に表示されます。",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF64748B)
+                                )
+                            }
+                        } else {
+                            val selfNameTrimmed = state.deviceName.trim()
+                            for (peer in state.discoveredPeers) {
+                                val partnerNameTrimmed = peer.deviceName.trim()
+                                val isCoupled = state.coupledDevices.any {
+                                    it.selfDeviceName == selfNameTrimmed && it.partnerDeviceName == partnerNameTrimmed
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                peer.deviceName,
+                                                fontWeight = FontWeight.Medium,
+                                                fontSize = 13.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .background(
+                                                        if (peer.transport == PeerTransport.P2P_LAN) Color(0xFFD1FAE5) else Color(0xFFDBEAFE),
+                                                        RoundedCornerShape(4.dp)
+                                                    )
+                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                            ) {
+                                                Text(
+                                                    text = if (peer.transport == PeerTransport.P2P_LAN) "P2P直接" else "中継",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (peer.transport == PeerTransport.P2P_LAN) Color(0xFF065F46) else Color(0xFF1E40AF)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            buildString {
+                                                append("${peer.role.wireValue} · ${peer.folderName ?: "未選択"}")
+                                                if (peer.transport == PeerTransport.P2P_LAN && !peer.host.isNullOrEmpty()) {
+                                                    append(" · ${peer.host}")
+                                                }
+                                            },
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF64748B),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Spacer(Modifier.width(6.dp))
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                                    ) {
+                                        Button(
+                                            onClick = { engine.requestPair(peer.id) },
+                                            enabled = !peer.busy,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                        ) {
+                                            Text(if (peer.busy) "接続中" else "接続", fontSize = 12.sp)
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                if (isCoupled) {
+                                                    engine.removeCoupledDevice(selfNameTrimmed, partnerNameTrimmed)
+                                                } else {
+                                                    engine.coupleDevice(partnerNameTrimmed)
+                                                }
+                                            },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                        ) {
+                                            Text(
+                                                if (isCoupled) "★ カップリング済" else "+ カップリング登録",
+                                                fontSize = 10.sp,
+                                                color = if (isCoupled) Color(0xFF059669) else Color(0xFF2563EB)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section 1.5: Coupling Management Card
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("端末同士のカップリング（自動接続）", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(
+                        "登録した相手端末が検出されると、双方の登録が一致したときに承認操作なしで自動接続します。",
+                        fontSize = 11.sp,
+                        color = Color(0xFF64748B)
+                    )
+
+                    OptionSwitchRow(
+                        label = "カップリング済み端末の検出時に自動接続",
+                        checked = state.autoCoupleEnabled,
+                        enabled = true,
+                        onCheckedChange = { engine.setAutoCoupleEnabled(it) }
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = manualCoupleInput,
+                            onValueChange = { manualCoupleInput = it },
+                            label = { Text("相手端末名を手動登録") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Button(
+                            onClick = {
+                                val target = manualCoupleInput.trim()
+                                if (target.isNotEmpty()) {
+                                    engine.coupleDevice(target)
+                                    manualCoupleInput = ""
+                                }
+                            },
+                            enabled = manualCoupleInput.trim().isNotEmpty()
+                        ) {
+                            Text("登録", fontSize = 12.sp)
+                        }
+                    }
+
+                    val activePairs = state.coupledDevices.filter {
+                        it.selfDeviceName == state.deviceName.trim()
+                    }
+                    if (activePairs.isEmpty()) {
+                        Text(
+                            "登録済みペアはまだありません（上の端末一覧の「+ カップリング登録」または名前入力で登録できます）",
+                            fontSize = 11.sp,
+                            color = Color(0xFF64748B)
+                        )
+                    } else {
+                        HorizontalDivider()
+                        for (c in activePairs) {
+                            val onlinePeer = state.discoveredPeers.find {
+                                it.deviceName.trim() == c.partnerDeviceName.trim()
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFFF8FAFC), RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "${c.selfDeviceName} ↔ ${c.partnerDeviceName}",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = when {
+                                            state.partnerPeer?.deviceName?.trim() == c.partnerDeviceName.trim() -> "● 接続中"
+                                            onlinePeer?.transport == PeerTransport.P2P_LAN -> "● P2P検出中 (${onlinePeer.host ?: "LAN"})"
+                                            onlinePeer != null -> "● 中継サーバーでオンライン"
+                                            else -> "○ 未検出"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = if (onlinePeer != null || state.partnerPeer?.deviceName?.trim() == c.partnerDeviceName.trim()) {
+                                            Color(0xFF059669)
+                                        } else {
+                                            Color(0xFF64748B)
+                                        }
+                                    )
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (state.sessionId == null && onlinePeer != null && !onlinePeer.busy) {
+                                        TextButton(onClick = {
+                                            engine.connectCoupledPartner(c.partnerDeviceName)
+                                        }) {
+                                            Text("接続", fontSize = 11.sp)
+                                        }
+                                    }
+                                    TextButton(onClick = {
+                                        engine.removeCoupledDevice(c.selfDeviceName, c.partnerDeviceName)
+                                    }) {
+                                        Text("解除", fontSize = 11.sp, color = Color(0xFFDC2626))
+                                    }
                                 }
                             }
                         }
@@ -572,7 +880,8 @@ private fun WorkspaceTab(engine: SyncBridgeEngine, state: SyncUiState) {
 @Composable
 private fun PipelineDashboardCard(
     state: SyncUiState,
-    onRequestBatteryExemption: () -> Unit
+    onRequestBatteryExemption: () -> Unit,
+    onRequestAllFilesAccess: () -> Unit
 ) {
     Card(colors = CardDefaults.cardColors(containerColor = Color.White)) {
         Column(
@@ -614,6 +923,20 @@ private fun PipelineDashboardCard(
                 Text("速度: ${formatBytes(state.speedBps)}/s", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
             }
 
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(
+                    text = "I/O: ${state.ioMode?.labelJa ?: if (state.hasAllFilesAccess) "POSIX 直接I/O (待機)" else "SAF Binder (待機)"}",
+                    fontSize = 10.sp,
+                    color = if (state.hasAllFilesAccess) Color(0xFF047857) else Color(0xFF475569)
+                )
+                Text(
+                    text = "DirectBuffer再利用: ${state.bufferHitRatePct}%",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = Color(0xFF2563EB)
+                )
+            }
+
             Text(
                 text = if (state.role == DeviceRole.RECEIVER) {
                     "DirectBuffer 書込キュー: ${formatBytes(state.bufferUsedBytes)} / ${formatBytes(state.bufferCapacityBytes)}" +
@@ -646,6 +969,27 @@ private fun PipelineDashboardCard(
                                 fontFamily = FontFamily.Monospace
                             )
                         }
+                    }
+                }
+            }
+
+            if (!state.hasAllFilesAccess && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFFEFF6FF), RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "全ファイルアクセス許可で SAF Binder を迂回し POSIX 直接I/O で高速化",
+                        fontSize = 11.sp,
+                        color = Color(0xFF1E40AF),
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onRequestAllFilesAccess) {
+                        Text("高速I/O有効化", fontSize = 11.sp)
                     }
                 }
             }

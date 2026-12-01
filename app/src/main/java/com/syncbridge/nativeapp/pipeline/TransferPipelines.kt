@@ -28,9 +28,17 @@ data class LaneStatusSnapshot(
     val congested: Boolean
 )
 
+interface HostDataLaneBridge {
+    fun openLaneCount(): Int
+    fun getLaneSnapshots(): List<LaneStatusSnapshot>
+    fun sendOnBestLane(payload: ByteArray, preferredLane: Int): Boolean
+    fun disconnectLanes()
+}
+
 /**
  * 4 dedicated WebSocket data lanes (/ws-data?sessionId=...&deviceId=...&lane=0..3)
- * with per-lane socket queueSize() congestion tracking.
+ * with per-lane socket queueSize() congestion tracking, plus host-bridge support for
+ * direct P2P LAN sessions.
  */
 class DataLaneManager(
     private val httpClient: OkHttpClient,
@@ -46,6 +54,14 @@ class DataLaneManager(
     private val laneOpen = Array(LANE_COUNT) { AtomicBoolean(false) }
     private val laneSentBytes = Array(LANE_COUNT) { AtomicLong(0L) }
     private val laneLock = Any()
+
+    @Volatile
+    private var hostBridge: HostDataLaneBridge? = null
+
+    fun attachHostLaneBridge(bridge: HostDataLaneBridge) {
+        disconnect()
+        hostBridge = bridge
+    }
 
     fun connect(baseWsUrl: String, sessionId: String, deviceId: String) {
         disconnect()
@@ -84,6 +100,9 @@ class DataLaneManager(
     }
 
     fun disconnect() {
+        val bridge = hostBridge
+        hostBridge = null
+        bridge?.disconnectLanes()
         synchronized(laneLock) {
             for (idx in 0 until LANE_COUNT) {
                 laneOpen[idx].set(false)
@@ -93,22 +112,34 @@ class DataLaneManager(
         }
     }
 
-    fun openLaneCount(): Int = laneOpen.count { it.get() }
+    fun openLaneCount(): Int {
+        val bridge = hostBridge
+        if (bridge != null) return bridge.openLaneCount()
+        return laneOpen.count { it.get() }
+    }
 
-    fun getSnapshots(): List<LaneStatusSnapshot> = (0 until LANE_COUNT).map { idx ->
-        val ws = lanes[idx]
-        val open = ws != null && laneOpen[idx].get()
-        val q = if (open) ws!!.queueSize() else 0L
-        LaneStatusSnapshot(
-            laneIndex = idx,
-            open = open,
-            queueBytes = q,
-            totalSentBytes = laneSentBytes[idx].get(),
-            congested = q >= HIGH_WATER_PER_LANE
-        )
+    fun getSnapshots(): List<LaneStatusSnapshot> {
+        val bridge = hostBridge
+        if (bridge != null) return bridge.getLaneSnapshots()
+        return (0 until LANE_COUNT).map { idx ->
+            val ws = lanes[idx]
+            val open = ws != null && laneOpen[idx].get()
+            val q = if (open) ws!!.queueSize() else 0L
+            LaneStatusSnapshot(
+                laneIndex = idx,
+                open = open,
+                queueBytes = q,
+                totalSentBytes = laneSentBytes[idx].get(),
+                congested = q >= HIGH_WATER_PER_LANE
+            )
+        }
     }
 
     fun sendOnBestLane(payload: ByteArray, preferredLane: Int): Boolean {
+        val bridge = hostBridge
+        if (bridge != null) {
+            return bridge.sendOnBestLane(payload, preferredLane)
+        }
         val ordered = IntArray(LANE_COUNT) { (preferredLane + it) % LANE_COUNT }
         for (idx in ordered) {
             val ws = lanes[idx]
@@ -154,9 +185,10 @@ data class WrittenFileInfo(
 /**
  * Receiver Producer-Consumer Pipeline:
  * - Producer (4 network lane threads -> Stage 1 lock): reorders chunks per file and coalesces
- *   into DirectByteBuffers, enforcing 56MB/28MB pause/resume + unconditional deadlock-breaker.
+ *   into DirectByteBuffers (128MB cap, 96MB/48MB pause/resume + unconditional deadlock-breaker).
  * - Consumer (strictly 1 single dedicated storage I/O thread): sequentially writes coalesced
- *   DirectByteBuffers via StorageSafEngine.FileChannel and releases buffers back to DirectBufferPool.
+ *   DirectByteBuffers via StorageSafEngine.FileChannel, preserves lastModified on POSIX mode,
+ *   and releases buffers back to DirectBufferPool.
  */
 class ReceiverWritePipeline(
     private val safEngine: StorageSafEngine,
@@ -167,13 +199,13 @@ class ReceiverWritePipeline(
     private val onError: (String, String) -> Unit
 ) {
     companion object {
-        const val WRITE_BUFFER_CAPACITY_BYTES = 80L * 1024L * 1024L
-        const val WRITE_PAUSE_THRESHOLD_BYTES = 56L * 1024L * 1024L
-        const val WRITE_RESUME_THRESHOLD_BYTES = 28L * 1024L * 1024L
-        const val WRITE_HARD_SAFETY_CAP_BYTES = 192L * 1024L * 1024L
-        const val STAGE2_MAX_QUEUED_BYTES = 24L * 1024L * 1024L
+        const val WRITE_BUFFER_CAPACITY_BYTES = 128L * 1024L * 1024L
+        const val WRITE_PAUSE_THRESHOLD_BYTES = 96L * 1024L * 1024L
+        const val WRITE_RESUME_THRESHOLD_BYTES = 48L * 1024L * 1024L
+        const val WRITE_HARD_SAFETY_CAP_BYTES = 224L * 1024L * 1024L
+        const val STAGE2_MAX_QUEUED_BYTES = 32L * 1024L * 1024L
         const val SINGLE_SHOT_LIMIT = 16 * 1024 * 1024
-        const val STREAM_BLOCK_BYTES = 8 * 1024 * 1024
+        const val STREAM_BLOCK_BYTES = 16 * 1024 * 1024
     }
 
     private class IncomingFile(
@@ -195,6 +227,7 @@ class ReceiverWritePipeline(
         class CompleteFile(
             val transferId: String,
             val relativePath: String,
+            val lastModified: Long,
             val sourceHash: String?,
             val totalBytes: Long,
             val buffer: PooledDirectBuffer
@@ -211,6 +244,7 @@ class ReceiverWritePipeline(
             val fileKey: String,
             val transferId: String,
             val relativePath: String,
+            val lastModified: Long,
             val blockBytes: Long,
             val totalFileSize: Long,
             val isLast: Boolean,
@@ -248,6 +282,7 @@ class ReceiverWritePipeline(
     }
 
     fun startTransfer(transferId: String) {
+        bufferPool.prewarm(1024 * 1024, 12)
         reset(transferId)
     }
 
@@ -384,6 +419,7 @@ class ReceiverWritePipeline(
                             fileKey = entry.fileKey,
                             transferId = entry.transferId,
                             relativePath = entry.relativePath,
+                            lastModified = entry.lastModified,
                             blockBytes = blockBytes.toLong(),
                             totalFileSize = entry.totalSize,
                             isLast = isLast,
@@ -430,6 +466,7 @@ class ReceiverWritePipeline(
                                 WriteJob.CompleteFile(
                                     transferId = entry.transferId,
                                     relativePath = entry.relativePath,
+                                    lastModified = entry.lastModified,
                                     sourceHash = entry.sourceHash,
                                     totalBytes = totalBytes.toLong(),
                                     buffer = buf
@@ -531,13 +568,14 @@ class ReceiverWritePipeline(
                                     channel.write(job.buffer.buffer)
                                 }
                             }
+                            val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
                             recordWrittenBytes(job.totalBytes, job.relativePath)
                             queueWrittenInfo(
                                 WrittenFileInfo(
                                     transferId = job.transferId,
                                     relativePath = job.relativePath,
                                     destSize = job.totalBytes,
-                                    destLastModified = System.currentTimeMillis(),
+                                    destLastModified = effectiveMtime,
                                     sourceHash = job.sourceHash
                                 ),
                                 flushNow = stage2Queue.isEmpty()
@@ -580,12 +618,13 @@ class ReceiverWritePipeline(
                                 openStreamChannel = null
                                 openStreamKey = null
                                 writerWaitingForStreamChunk.set(false)
+                                val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
                                 queueWrittenInfo(
                                     WrittenFileInfo(
                                         transferId = job.transferId,
                                         relativePath = job.relativePath,
                                         destSize = job.totalFileSize,
-                                        destLastModified = System.currentTimeMillis(),
+                                        destLastModified = effectiveMtime,
                                         sourceHash = job.sourceHash
                                     ),
                                     flushNow = true
@@ -638,28 +677,30 @@ class ReceiverWritePipeline(
 }
 
 /**
- * Sender Producer-Consumer Pipeline:
- * - Producer (strictly 1 single dedicated storage reader thread): opens SAF ParcelFileDescriptor
- *   + FileChannel and reads directly into PooledDirectBuffers (ByteBuffer.allocateDirect),
- *   batching small files (<= 128 KB) into SBAT frames and streaming large files in 1 MB chunks.
- * - Consumer (4 network lane worker threads): pull frames from bounded readQueue and send across
+ * Multi-Worker Sender Producer-Consumer Pipeline:
+ * - Producers (3 concurrent storage reader + SHA-256 workers): read files directly into
+ *   PooledDirectBuffers (ByteBuffer.allocateDirect) using UFS / POSIX queue concurrency,
+ *   batching small files (<= 128 KB) into SBAT frames and streaming large files in 1 MB chunks,
+ *   and reporting true storage read throughput separately from network throughput.
+ * - Consumers (4 network lane worker threads): pull frames from bounded readQueue and send across
  *   the 4 WebSocket data lanes with congestion backpressure & remote writePaused support.
  */
 class SenderReadPipeline(
     private val safEngine: StorageSafEngine,
     private val bufferPool: DirectBufferPool,
     private val laneManager: DataLaneManager,
-    private val onProgress: (deltaBytes: Long, readBps: Long, readQueueBytes: Long, currentFile: String) -> Unit,
+    private val onProgress: (deltaBytes: Long, netSendBps: Long, readBps: Long, readQueueBytes: Long, currentFile: String) -> Unit,
     private val onHashComputed: (relPath: String, sha256: String) -> Unit,
     private val onError: (String, String) -> Unit,
     private val onAllEnqueued: () -> Unit
 ) {
     companion object {
+        const val READER_WORKERS = 3
         const val CHUNK_SIZE_BYTES = 1024 * 1024 // 1 MB chunks
         const val SMALL_FILE_BATCH_THRESHOLD = 128 * 1024
         const val MAX_BATCH_ITEMS = 16
         const val MAX_BATCH_BYTES = 512 * 1024
-        const val MAX_QUEUED_READ_BYTES = 48L * 1024L * 1024L
+        const val MAX_QUEUED_READ_BYTES = 64L * 1024L * 1024L
     }
 
     private class OutboundJob(
@@ -671,8 +712,8 @@ class SenderReadPipeline(
         }
     }
 
-    private val readerExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "SyncBridge-SingleReader").apply { isDaemon = true }
+    private val readerExecutor = Executors.newFixedThreadPool(READER_WORKERS) { r ->
+        Thread(r, "SyncBridge-Reader").apply { isDaemon = true }
     }
     private val senderExecutor = Executors.newFixedThreadPool(DataLaneManager.LANE_COUNT) { r ->
         Thread(r, "SyncBridge-NetLane").apply { isDaemon = true }
@@ -683,6 +724,9 @@ class SenderReadPipeline(
     private val remotePaused = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
     private val readerFinished = AtomicBoolean(false)
+    private val readWindowStartMs = AtomicLong(System.currentTimeMillis())
+    private val readWindowBytes = AtomicLong(0L)
+    private val currentReadBps = AtomicLong(0L)
 
     fun setRemotePaused(paused: Boolean) {
         remotePaused.set(paused)
@@ -692,9 +736,29 @@ class SenderReadPipeline(
 
     fun startSending(transferId: String, files: List<FileEntryMeta>) {
         cancel()
+        bufferPool.prewarm(1024 * 1024, 12)
         cancelled.set(false)
         readerFinished.set(false)
         remotePaused.set(false)
+        readWindowStartMs.set(System.currentTimeMillis())
+        readWindowBytes.set(0L)
+        currentReadBps.set(0L)
+
+        val nextIndex = AtomicInteger(0)
+        val workerCount = files.size.coerceIn(1, READER_WORKERS)
+        val readerRemaining = AtomicInteger(workerCount)
+
+        for (w in 0 until workerCount) {
+            readerExecutor.execute {
+                try {
+                    runReaderWorkerLoop(transferId, files, nextIndex)
+                } finally {
+                    if (readerRemaining.decrementAndGet() == 0) {
+                        readerFinished.set(true)
+                    }
+                }
+            }
+        }
 
         val latchCounter = AtomicInteger(DataLaneManager.LANE_COUNT)
         for (laneIdx in 0 until DataLaneManager.LANE_COUNT) {
@@ -708,17 +772,28 @@ class SenderReadPipeline(
                 }
             }
         }
+    }
 
-        readerExecutor.execute {
-            runSingleReaderLoop(transferId, files)
+    private fun recordStorageReadBytes(bytes: Long) {
+        if (bytes <= 0L) return
+        val wb = readWindowBytes.addAndGet(bytes)
+        val now = System.currentTimeMillis()
+        val elapsed = (now - readWindowStartMs.get()).coerceAtLeast(100L)
+        val bps = (wb * 1000L) / elapsed
+        currentReadBps.set(bps)
+        if (elapsed >= 2000L) {
+            readWindowStartMs.set(now)
+            readWindowBytes.set(0L)
         }
     }
 
-    private fun runSingleReaderLoop(transferId: String, files: List<FileEntryMeta>) {
+    private fun runReaderWorkerLoop(
+        transferId: String,
+        files: List<FileEntryMeta>,
+        nextIndex: AtomicInteger
+    ) {
         val batchAccum = ArrayList<Pair<ChunkHeader, PooledDirectBuffer>>(MAX_BATCH_ITEMS)
         var batchBytes = 0
-        var readWindowStart = System.currentTimeMillis()
-        var readWindowBytes = 0L
 
         fun flushBatch() {
             if (batchAccum.isEmpty()) return
@@ -728,8 +803,10 @@ class SenderReadPipeline(
         }
 
         try {
-            for (meta in files) {
-                if (cancelled.get()) break
+            while (!cancelled.get()) {
+                val idx = nextIndex.getAndIncrement()
+                if (idx >= files.size) break
+                val meta = files[idx]
                 val totalSize = meta.size
 
                 if (totalSize <= SMALL_FILE_BATCH_THRESHOLD) {
@@ -752,6 +829,8 @@ class SenderReadPipeline(
                         direct.limit(0)
                     }
                     direct.flip()
+                    recordStorageReadBytes(readTotal.toLong())
+
                     val digest = MessageDigest.getInstance("SHA-256")
                     digest.update(direct.slice())
                     val sha = digest.digest().joinToString("") { b -> "%02x".format(b) }
@@ -770,14 +849,12 @@ class SenderReadPipeline(
                     batchAccum.add(hdr to pooled)
                     batchBytes += readTotal
 
-                    readWindowBytes += readTotal
                     if (batchAccum.size >= MAX_BATCH_ITEMS || batchBytes >= MAX_BATCH_BYTES) {
                         flushBatch()
                     }
                     continue
                 }
 
-                // Flush any accumulated small-file batch before streaming a larger file
                 flushBatch()
 
                 val totalChunks = ((totalSize + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).toInt().coerceAtLeast(1)
@@ -797,6 +874,7 @@ class SenderReadPipeline(
                             readTotal += n
                         }
                         direct.flip()
+                        recordStorageReadBytes(readTotal.toLong())
                         digest.update(direct.slice())
 
                         val isLast = chunkIndex == totalChunks - 1
@@ -817,12 +895,6 @@ class SenderReadPipeline(
                             isLastChunk = isLast
                         )
                         enqueueBounded(OutboundJob(listOf(hdr to pooled), readTotal))
-                        readWindowBytes += readTotal
-                        val now = System.currentTimeMillis()
-                        if (now - readWindowStart >= 2000L) {
-                            readWindowStart = now
-                            readWindowBytes = 0L
-                        }
                     }
                 }
             }
@@ -831,14 +903,12 @@ class SenderReadPipeline(
             for ((_, b) in batchAccum) b.release()
             batchAccum.clear()
             onError("", t.message ?: "送信元読み取りエラー")
-        } finally {
-            readerFinished.set(true)
         }
     }
 
     private fun enqueueBounded(job: OutboundJob) {
         while (!cancelled.get() && queuedReadBytes.get() >= MAX_QUEUED_READ_BYTES) {
-            Thread.sleep(10)
+            Thread.sleep(8)
         }
         if (cancelled.get()) {
             job.releaseAll()
@@ -854,7 +924,7 @@ class SenderReadPipeline(
 
         while (!cancelled.get()) {
             if (remotePaused.get()) {
-                Thread.sleep(25)
+                Thread.sleep(20)
                 continue
             }
             val job = queue.poll(30, TimeUnit.MILLISECONDS)
@@ -868,7 +938,7 @@ class SenderReadPipeline(
                 val frame = SyncBinaryCodec.encodeBatch(job.items.map { it.first to it.second.buffer })
                 while (!cancelled.get()) {
                     if (remotePaused.get()) {
-                        Thread.sleep(25)
+                        Thread.sleep(20)
                         continue
                     }
                     if (laneManager.sendOnBestLane(frame, laneIdx)) {
@@ -881,10 +951,16 @@ class SenderReadPipeline(
                             winBytes = 0L
                         }
                         val lastName = job.items.lastOrNull()?.first?.relativePath ?: ""
-                        onProgress(job.byteLen.toLong(), bps, queuedReadBytes.get(), lastName)
+                        onProgress(
+                            job.byteLen.toLong(),
+                            bps,
+                            currentReadBps.get(),
+                            queuedReadBytes.get(),
+                            lastName
+                        )
                         break
                     }
-                    Thread.sleep(15)
+                    Thread.sleep(10)
                 }
             } finally {
                 queuedReadBytes.addAndGet(-job.byteLen.toLong())

@@ -21,14 +21,16 @@ class PooledDirectBuffer internal constructor(
 }
 
 /**
- * Reusable off-heap Direct ByteBuffer pool (ByteBuffer.allocateDirect) to minimize GC churn
- * and avoid extra JVM-heap copies when reading/writing FileChannel descriptors.
+ * Reusable off-heap Direct ByteBuffer pool (ByteBuffer.allocateDirect) with pre-warming and
+ * hit-rate tracking to minimize GC churn and avoid JVM-heap copies on FileChannel I/O.
  */
 class DirectBufferPool(
-    private val maxPooledBytes: Long = 96L * 1024L * 1024L
+    private val maxPooledBytes: Long = 128L * 1024L * 1024L
 ) {
     private val buckets = ConcurrentHashMap<Int, ConcurrentLinkedQueue<ByteBuffer>>()
     private val pooledBytes = AtomicLong(0L)
+    private val poolHits = AtomicLong(0L)
+    private val totalRequests = AtomicLong(0L)
 
     private fun bucketSizeFor(minBytes: Int): Int {
         val target = minBytes.coerceAtLeast(64 * 1024)
@@ -39,11 +41,30 @@ class DirectBufferPool(
         return cap.coerceAtLeast(target)
     }
 
+    fun prewarm(chunkBytes: Int = 1024 * 1024, count: Int = 8) {
+        val bucket = bucketSizeFor(chunkBytes)
+        val queue = buckets.computeIfAbsent(bucket) { ConcurrentLinkedQueue() }
+        val existing = queue.size
+        val toAlloc = (count - existing).coerceAtLeast(0)
+        for (i in 0 until toAlloc) {
+            if (pooledBytes.get() + bucket > maxPooledBytes) break
+            val direct = ByteBuffer.allocateDirect(bucket)
+            if (pooledBytes.addAndGet(bucket.toLong()) <= maxPooledBytes) {
+                queue.offer(direct)
+            } else {
+                pooledBytes.addAndGet(-bucket.toLong())
+                break
+            }
+        }
+    }
+
     fun acquire(minCapacity: Int): PooledDirectBuffer {
+        totalRequests.incrementAndGet()
         val bucket = bucketSizeFor(minCapacity)
         val queue = buckets.computeIfAbsent(bucket) { ConcurrentLinkedQueue() }
         val reused = queue.poll()
         if (reused != null) {
+            poolHits.incrementAndGet()
             pooledBytes.addAndGet(-bucket.toLong())
             reused.clear()
             return PooledDirectBuffer(reused, bucket, this)
@@ -67,9 +88,17 @@ class DirectBufferPool(
         }
     }
 
+    fun hitRatePercent(): Int {
+        val reqs = totalRequests.get()
+        if (reqs <= 0L) return 0
+        return ((poolHits.get() * 100L) / reqs).toInt().coerceIn(0, 100)
+    }
+
     fun clear() {
         buckets.clear()
         pooledBytes.set(0L)
+        poolHits.set(0L)
+        totalRequests.set(0L)
     }
 
     fun currentPooledBytes(): Long = pooledBytes.get()

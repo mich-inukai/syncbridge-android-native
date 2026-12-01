@@ -53,6 +53,20 @@ class LocalPersistence(private val context: Context) {
         return created
     }
 
+    fun isAutoCoupleEnabled(): Boolean =
+        prefs.getBoolean("auto_couple_enabled", true)
+
+    fun setAutoCoupleEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("auto_couple_enabled", enabled).apply()
+    }
+
+    fun isRelayEnabled(): Boolean =
+        prefs.getBoolean("relay_enabled", false)
+
+    fun setRelayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("relay_enabled", enabled).apply()
+    }
+
     fun getSyncOptions(): SyncOptions = SyncOptions(
         deleteRemoved = prefs.getBoolean("opt_delete_removed", false),
         verifyHashOnMtimeMismatch = prefs.getBoolean("opt_verify_hash", true),

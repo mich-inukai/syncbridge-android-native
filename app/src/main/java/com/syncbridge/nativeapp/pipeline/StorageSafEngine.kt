@@ -1,36 +1,50 @@
 package com.syncbridge.nativeapp.pipeline
 
+import android.Manifest
 import android.content.ContentResolver
+import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
+import androidx.core.content.ContextCompat
 import com.syncbridge.nativeapp.protocol.FileEntryMeta
 import com.syncbridge.nativeapp.protocol.ManifestEntry
+import com.syncbridge.nativeapp.protocol.StorageIoMode
 import org.json.JSONObject
+import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * High-speed Storage Access Framework (SAF) engine:
- * - Traverses directories directly via DocumentsContract.buildChildDocumentsUriUsingTree + ContentResolver.query
- *   (avoiding slow DocumentFile wrapper allocations).
- * - Opens ParcelFileDescriptor + FileChannel and transfers directly using Direct ByteBuffers
- *   (ByteBuffer.allocateDirect) without intermediate heap copies.
- * - Bounds directory documentId LRU cache to 2,048 entries to prevent memory/binder bloat on huge trees.
+ * Dual-Engine High-Speed Android Storage Engine:
+ * 1. DIRECT_POSIX (fastest): When MANAGE_EXTERNAL_STORAGE (or API 29 legacy storage permission) is
+ *    granted and the selected SAF tree maps to /storage/emulated/0/... or /storage/<uuid>/...,
+ *    bypasses SAF Binder IPC completely for multi-threaded POSIX File scanning, direct FileChannel
+ *    RandomAccessFile I/O, and exact lastModified timestamp preservation.
+ * 2. SAF_BINDER (universal fallback): Uses DocumentsContract.buildChildDocumentsUriUsingTree +
+ *    ContentResolver.query() + LRU documentId caches + ParcelFileDescriptor.fileDescriptor FileChannel
+ *    with Direct ByteBuffers (avoiding DocumentFile wrappers).
  */
 class StorageSafEngine(
-    private val contentResolver: ContentResolver,
+    private val appContext: Context,
     private val treeUri: Uri
 ) {
     companion object {
         private const val DIR_MIME = DocumentsContract.Document.MIME_TYPE_DIR
         private const val MANIFEST_NAME = ".syncbridge-manifest.json"
-        private const val MAX_DIR_CACHE_ENTRIES = 2048
-        private const val MAX_FILE_CACHE_ENTRIES = 4096
+        private const val MAX_DIR_CACHE_ENTRIES = 4096
+        private const val MAX_FILE_CACHE_ENTRIES = 8192
 
         private val SCAN_PROJECTION = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -39,12 +53,29 @@ class StorageSafEngine(
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
+
+        fun hasAllFilesAccess(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                Environment.isExternalStorageManager()
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
     }
 
+    private val contentResolver: ContentResolver = appContext.contentResolver
     private val rootDocId: String = DocumentsContract.getTreeDocumentId(treeUri)
+    private val directRootDir: File? = resolveDirectRootDir()
+    private val dirCreateLock = Any()
+
+    val ioMode: StorageIoMode =
+        if (directRootDir != null) StorageIoMode.DIRECT_POSIX else StorageIoMode.SAF_BINDER
 
     private val dirIdCache: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        object : LinkedHashMap<String, String>(512, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
                 return size > MAX_DIR_CACHE_ENTRIES
             }
@@ -52,7 +83,7 @@ class StorageSafEngine(
     )
 
     private val fileIdCache: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(512, 0.75f, true) {
+        object : LinkedHashMap<String, String>(1024, 0.75f, true) {
             override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
                 return size > MAX_FILE_CACHE_ENTRIES
             }
@@ -63,7 +94,49 @@ class StorageSafEngine(
         dirIdCache[""] = rootDocId
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolveDirectRootDir(): File? {
+        if (!hasAllFilesAccess(appContext)) return null
+        val authority = treeUri.authority ?: return null
+        if (authority != "com.android.externalstorage.documents") return null
+        val colon = rootDocId.indexOf(':')
+        if (colon < 0) return null
+        val volume = rootDocId.substring(0, colon)
+        val subPath = rootDocId.substring(colon + 1).trimStart('/')
+
+        val baseDir: File = if (volume.equals("primary", ignoreCase = true)) {
+            Environment.getExternalStorageDirectory()
+        } else {
+            File("/storage", volume)
+        }
+        val candidate = if (subPath.isEmpty()) baseDir else File(baseDir, subPath)
+        return try {
+            if (candidate.exists() && candidate.isDirectory && candidate.canRead()) {
+                candidate
+            } else {
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveDirectChildFile(relativePath: String): File? {
+        val root = directRootDir ?: return null
+        val parts = relativePath.split('/').filter { it.isNotEmpty() && it != "." && it != ".." }
+        if (parts.isEmpty()) return null
+        var cur = root
+        for (p in parts) {
+            cur = File(cur, p)
+        }
+        return cur
+    }
+
     fun getRootFolderName(): String {
+        directRootDir?.let { dir ->
+            val n = dir.name
+            if (!n.isNullOrBlank()) return n
+        }
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
         contentResolver.query(
             docUri,
@@ -80,12 +153,105 @@ class StorageSafEngine(
         return rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
     }
 
-    /**
-     * Fast breadth-first SAF tree scan via ContentResolver.query() without DocumentFile wrappers.
-     */
     fun scanAllFiles(
         skipHidden: Boolean = true,
         onBatch: ((Int, Long) -> Unit)? = null
+    ): List<FileEntryMeta> {
+        val direct = directRootDir
+        if (direct != null) {
+            return scanAllFilesDirectPosix(direct, skipHidden, onBatch)
+        }
+        return scanAllFilesSaf(skipHidden, onBatch)
+    }
+
+    /**
+     * Multi-threaded native POSIX directory scanner (zero Binder IPC overhead).
+     */
+    private fun scanAllFilesDirectPosix(
+        rootDir: File,
+        skipHidden: Boolean,
+        onBatch: ((Int, Long) -> Unit)?
+    ): List<FileEntryMeta> {
+        val collected = ConcurrentLinkedQueue<FileEntryMeta>()
+        val count = AtomicInteger(0)
+        val totalBytes = AtomicLong(0L)
+        val topChildren = rootDir.listFiles() ?: return emptyList()
+
+        val subDirs = ArrayList<Pair<String, File>>()
+        for (child in topChildren) {
+            val name = child.name
+            if (name == MANIFEST_NAME) continue
+            if (skipHidden && name.startsWith(".")) continue
+            if (child.isDirectory) {
+                subDirs.add(name to child)
+            } else if (child.isFile) {
+                val len = child.length()
+                collected.add(FileEntryMeta(name, len, child.lastModified()))
+                val c = count.incrementAndGet()
+                val tb = totalBytes.addAndGet(len)
+                if (c % 500 == 0) onBatch?.invoke(c, tb)
+            }
+        }
+
+        if (subDirs.isNotEmpty()) {
+            val workerCount = subDirs.size.coerceIn(1, 4)
+            val pool = Executors.newFixedThreadPool(workerCount) { r ->
+                Thread(r, "SyncBridge-PosixScan").apply { isDaemon = true }
+            }
+            val dirQueue = ConcurrentLinkedQueue(subDirs)
+            val activeWorkers = AtomicInteger(workerCount)
+            val latch = java.util.concurrent.CountDownLatch(workerCount)
+
+            for (w in 0 until workerCount) {
+                pool.execute {
+                    try {
+                        val localStack = ArrayDeque<Pair<String, File>>()
+                        while (true) {
+                            val item = localStack.removeFirstOrNull() ?: dirQueue.poll() ?: break
+                            val (prefix, dir) = item
+                            val children = dir.listFiles() ?: continue
+                            for (f in children) {
+                                val fname = f.name
+                                if (fname == MANIFEST_NAME) continue
+                                if (skipHidden && fname.startsWith(".")) continue
+                                val rel = "$prefix/$fname"
+                                if (f.isDirectory) {
+                                    if (dirQueue.size < 64) dirQueue.offer(rel to f)
+                                    else localStack.addFirst(rel to f)
+                                } else if (f.isFile) {
+                                    val len = f.length()
+                                    collected.add(FileEntryMeta(rel, len, f.lastModified()))
+                                    val c = count.incrementAndGet()
+                                    val tb = totalBytes.addAndGet(len)
+                                    if (c % 500 == 0) onBatch?.invoke(c, tb)
+                                }
+                            }
+                        }
+                    } finally {
+                        activeWorkers.decrementAndGet()
+                        latch.countDown()
+                    }
+                }
+            }
+            try {
+                latch.await()
+            } finally {
+                pool.shutdown()
+            }
+        }
+
+        val sorted = collected.toMutableList()
+        sorted.sortBy { it.relativePath }
+        onBatch?.invoke(sorted.size, totalBytes.get())
+        return sorted
+    }
+
+    /**
+     * Fast breadth-first SAF tree scan via ContentResolver.query() without DocumentFile wrappers.
+     */
+    private fun scanAllFilesSaf(
+        skipHidden: Boolean,
+        onBatch: ((Int, Long) -> Unit)?
     ): List<FileEntryMeta> {
         dirIdCache.clear()
         fileIdCache.clear()
@@ -163,29 +329,31 @@ class StorageSafEngine(
 
     private fun ensureParentDirDocId(segments: List<String>): String {
         if (segments.isEmpty()) return rootDocId
-        var currentDocId = rootDocId
-        var key = ""
-        for (seg in segments) {
-            key = if (key.isEmpty()) seg else "$key/$seg"
-            val cached = dirIdCache[key]
-            if (cached != null) {
-                currentDocId = cached
-                continue
+        synchronized(dirCreateLock) {
+            var currentDocId = rootDocId
+            var key = ""
+            for (seg in segments) {
+                key = if (key.isEmpty()) seg else "$key/$seg"
+                val cached = dirIdCache[key]
+                if (cached != null) {
+                    currentDocId = cached
+                    continue
+                }
+                val found = findChildDocId(currentDocId, seg)
+                if (found != null && found.second == DIR_MIME) {
+                    dirIdCache[key] = found.first
+                    currentDocId = found.first
+                    continue
+                }
+                val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
+                val createdUri = DocumentsContract.createDocument(contentResolver, parentUri, DIR_MIME, seg)
+                    ?: throw IllegalStateException("フォルダ作成に失敗しました: $key")
+                val createdId = DocumentsContract.getDocumentId(createdUri)
+                dirIdCache[key] = createdId
+                currentDocId = createdId
             }
-            val found = findChildDocId(currentDocId, seg)
-            if (found != null && found.second == DIR_MIME) {
-                dirIdCache[key] = found.first
-                currentDocId = found.first
-                continue
-            }
-            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentDocId)
-            val createdUri = DocumentsContract.createDocument(contentResolver, parentUri, DIR_MIME, seg)
-                ?: throw IllegalStateException("フォルダ作成に失敗しました: $key")
-            val createdId = DocumentsContract.getDocumentId(createdUri)
-            dirIdCache[key] = createdId
-            currentDocId = createdId
+            return currentDocId
         }
-        return currentDocId
     }
 
     private fun resolveExistingFileDocId(relativePath: String): String? {
@@ -215,6 +383,27 @@ class StorageSafEngine(
     }
 
     fun openWriteChannel(relativePath: String): Pair<AutoCloseable, FileChannel> {
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null) {
+            val parent = directTarget.parentFile
+            if (parent != null && !parent.exists()) {
+                synchronized(dirCreateLock) {
+                    if (!parent.exists()) parent.mkdirs()
+                }
+            }
+            val raf = RandomAccessFile(directTarget, "rw")
+            val channel = raf.channel
+            channel.truncate(0L)
+            val handle = AutoCloseable {
+                try {
+                    channel.close()
+                } finally {
+                    raf.close()
+                }
+            }
+            return handle to channel
+        }
+
         val parts = relativePath.split('/').filter { it.isNotEmpty() }
         require(parts.isNotEmpty()) { "無効な相対パス: $relativePath" }
         val fileName = parts.last()
@@ -244,12 +433,11 @@ class StorageSafEngine(
             ?: contentResolver.openFileDescriptor(docUri, "w")
             ?: throw IllegalStateException("FileDescriptor を開けません: $relativePath")
 
-        val fos = FileOutputStream(pfd.fileDescriptor)
+        val fos = java.io.FileOutputStream(pfd.fileDescriptor)
         val channel = fos.channel
         try {
             channel.truncate(0L)
         } catch (_: Throwable) {
-            // Best-effort truncate if "wt" already truncated
         }
         val handle = AutoCloseable {
             try {
@@ -266,6 +454,20 @@ class StorageSafEngine(
     }
 
     fun openReadChannel(relativePath: String): Pair<AutoCloseable, FileChannel> {
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null && directTarget.exists() && directTarget.isFile) {
+            val fis = FileInputStream(directTarget)
+            val channel = fis.channel
+            val handle = AutoCloseable {
+                try {
+                    channel.close()
+                } finally {
+                    fis.close()
+                }
+            }
+            return handle to channel
+        }
+
         val docId = resolveExistingFileDocId(relativePath)
             ?: throw IllegalStateException("読み取り対象ファイルが見つかりません: $relativePath")
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
@@ -287,7 +489,25 @@ class StorageSafEngine(
         return handle to channel
     }
 
+    fun preserveLastModified(relativePath: String, lastModifiedMs: Long): Long {
+        if (lastModifiedMs <= 0L) return System.currentTimeMillis()
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null && directTarget.exists()) {
+            try {
+                if (directTarget.setLastModified(lastModifiedMs)) {
+                    return lastModifiedMs
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return System.currentTimeMillis()
+    }
+
     fun deleteRelativeFile(relativePath: String): Boolean {
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null && directTarget.exists()) {
+            return directTarget.delete()
+        }
         val docId = resolveExistingFileDocId(relativePath) ?: return false
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
         fileIdCache.remove(relativePath)
@@ -324,12 +544,23 @@ class StorageSafEngine(
 
     fun readManifest(): MutableMap<String, ManifestEntry> {
         val out = LinkedHashMap<String, ManifestEntry>()
-        val found = findChildDocId(rootDocId, MANIFEST_NAME) ?: return out
-        if (found.second == DIR_MIME) return out
-        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.first)
-        val jsonText = contentResolver.openInputStream(docUri)?.bufferedReader(Charsets.UTF_8)?.use {
-            it.readText()
-        } ?: return out
+        val jsonText = if (directRootDir != null) {
+            val mf = File(directRootDir, MANIFEST_NAME)
+            if (!mf.exists() || !mf.isFile) return out
+            try {
+                mf.readText(Charsets.UTF_8)
+            } catch (_: Throwable) {
+                return out
+            }
+        } else {
+            val found = findChildDocId(rootDocId, MANIFEST_NAME) ?: return out
+            if (found.second == DIR_MIME) return out
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.first)
+            contentResolver.openInputStream(docUri)?.bufferedReader(Charsets.UTF_8)?.use {
+                it.readText()
+            } ?: return out
+        }
+
         return try {
             val root = JSONObject(jsonText)
             val entriesObj = root.optJSONObject("entries") ?: root

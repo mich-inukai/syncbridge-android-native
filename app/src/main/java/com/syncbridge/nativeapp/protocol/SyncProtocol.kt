@@ -64,6 +64,11 @@ data class ManifestEntry(
     }
 }
 
+enum class PeerTransport(val labelJa: String) {
+    P2P_LAN("P2P (LAN直接)"),
+    RELAY("中継サーバー")
+}
+
 data class PeerInfo(
     val id: String,
     val deviceId: String?,
@@ -74,21 +79,51 @@ data class PeerInfo(
     val ready: Boolean,
     val fileCount: Int?,
     val totalBytes: Long?,
-    val busy: Boolean
+    val busy: Boolean,
+    val transport: PeerTransport = PeerTransport.RELAY,
+    val host: String? = null,
+    val port: Int? = null
 ) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        if (!deviceId.isNullOrEmpty()) put("deviceId", deviceId)
+        put("role", role.wireValue)
+        put("deviceName", deviceName)
+        if (!folderName.isNullOrEmpty()) put("folderName", folderName)
+        if (!storageMode.isNullOrEmpty()) put("storageMode", storageMode)
+        put("ready", ready)
+        if (fileCount != null) put("fileCount", fileCount)
+        if (totalBytes != null) put("totalBytes", totalBytes)
+        put("busy", busy)
+        put("transport", transport.name)
+        if (!host.isNullOrEmpty()) put("host", host)
+        if (port != null) put("port", port)
+    }
+
     companion object {
-        fun fromJson(obj: JSONObject): PeerInfo = PeerInfo(
-            id = obj.optString("id", ""),
-            deviceId = obj.optString("deviceId", "").takeIf { it.isNotEmpty() },
-            role = DeviceRole.fromWire(obj.optString("role", "sender")),
-            deviceName = obj.optString("deviceName", "device"),
-            folderName = obj.optString("folderName", "").takeIf { it.isNotEmpty() },
-            storageMode = obj.optString("storageMode", "").takeIf { it.isNotEmpty() },
-            ready = obj.optBoolean("ready", false),
-            fileCount = if (obj.has("fileCount") && !obj.isNull("fileCount")) obj.optInt("fileCount") else null,
-            totalBytes = if (obj.has("totalBytes") && !obj.isNull("totalBytes")) obj.optLong("totalBytes") else null,
-            busy = obj.optBoolean("busy", false)
-        )
+        fun fromJson(obj: JSONObject, defaultTransport: PeerTransport = PeerTransport.RELAY): PeerInfo {
+            val transportRaw = obj.optString("transport", "")
+            val transport = when (transportRaw) {
+                PeerTransport.P2P_LAN.name -> PeerTransport.P2P_LAN
+                PeerTransport.RELAY.name -> PeerTransport.RELAY
+                else -> defaultTransport
+            }
+            return PeerInfo(
+                id = obj.optString("id", ""),
+                deviceId = obj.optString("deviceId", "").takeIf { it.isNotEmpty() },
+                role = DeviceRole.fromWire(obj.optString("role", "sender")),
+                deviceName = obj.optString("deviceName", "device"),
+                folderName = obj.optString("folderName", "").takeIf { it.isNotEmpty() },
+                storageMode = obj.optString("storageMode", "").takeIf { it.isNotEmpty() },
+                ready = obj.optBoolean("ready", false),
+                fileCount = if (obj.has("fileCount") && !obj.isNull("fileCount")) obj.optInt("fileCount") else null,
+                totalBytes = if (obj.has("totalBytes") && !obj.isNull("totalBytes")) obj.optLong("totalBytes") else null,
+                busy = obj.optBoolean("busy", false),
+                transport = transport,
+                host = obj.optString("host", "").takeIf { it.isNotEmpty() },
+                port = if (obj.has("port") && !obj.isNull("port")) obj.optInt("port") else null
+            )
+        }
     }
 }
 
@@ -192,6 +227,19 @@ data class FolderSummaryNode(
     val fileCount: Int,
     val totalBytes: Long,
     val depth: Int
+)
+
+enum class StorageIoMode(val labelJa: String) {
+    DIRECT_POSIX("POSIX 直接I/O (高速)"),
+    SAF_BINDER("SAF Binder経由")
+}
+
+data class TransferStatPoint(
+    val elapsedSec: Int,
+    val speedBytesPerSec: Long,
+    val readBytesPerSec: Long,
+    val writeBytesPerSec: Long,
+    val transferredBytes: Long
 )
 
 data class ChunkHeader(
