@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.SyncBridgeNative" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>
