@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.util.Base64
+import com.syncbridge.nativeapp.pipeline.DataLaneManager
 import com.syncbridge.nativeapp.pipeline.HostDataLaneBridge
 import com.syncbridge.nativeapp.pipeline.LaneStatusSnapshot
 import com.syncbridge.nativeapp.protocol.DeviceRole
@@ -37,12 +38,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Pure-Kotlin LAN P2P discovery & direct 4-lane WebSocket transport for SyncBridge Native:
+ * Pure-Kotlin LAN P2P discovery & direct 2-lane shared WebSocket transport for SyncBridge Native:
  * - Zero new Gradle dependencies.
  * - Combines Android NsdManager (_syncbridge._tcp.) + UDP Broadcast/Multicast (port 48915)
  *   for reliable peer discovery on local Wi-Fi / hotspot networks without any relay server.
  * - Runs an embedded RFC 6455 WebSocket server supporting /ws (control JSON) and
- *   /ws-data?lane=0..3 (binary transfer lanes).
+ *   /ws-data?lane=0..1 (shared binary transfer lanes).
  */
 class P2pLanNode(
     private val appContext: Context,
@@ -59,7 +60,7 @@ class P2pLanNode(
         const val NSD_SERVICE_TYPE = "_syncbridge._tcp."
         const val BEACON_MAGIC = "SB_P2P_V1"
         const val PEER_TTL_MS = 10_500L
-        const val LANE_COUNT = 4
+        const val LANE_COUNT = 2
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     }
 
@@ -86,8 +87,19 @@ class P2pLanNode(
         private val writeLock = Any()
         private val closed = AtomicBoolean(false)
         val sentBytes = AtomicLong(0L)
+        val inFlightBytes = AtomicLong(0L)
+        private val winStartMs = AtomicLong(System.currentTimeMillis())
+        private val winBytes = AtomicLong(0L)
+        private val currentBps = AtomicLong(0L)
+        private val lastSendAtMs = AtomicLong(0L)
 
         fun isOpen(): Boolean = !closed.get() && !socket.isClosed
+
+        fun currentBytesPerSec(): Long {
+            val now = System.currentTimeMillis()
+            val last = lastSendAtMs.get()
+            return if (isOpen() && last > 0L && now - last <= 1800L) currentBps.get() else 0L
+        }
 
         fun sendText(text: String): Boolean =
             sendFrame(0x1, text.toByteArray(Charsets.UTF_8))
@@ -101,41 +113,59 @@ class P2pLanNode(
 
         private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {
             if (!isOpen()) return false
-            return synchronized(writeLock) {
-                if (!isOpen()) return@synchronized false
-                try {
-                    val len = payload.size
-                    val header = when {
-                        len < 126 -> byteArrayOf(
-                            (0x80 or opcode).toByte(),
-                            len.toByte()
-                        )
-                        len <= 65535 -> byteArrayOf(
-                            (0x80 or opcode).toByte(),
-                            126.toByte(),
-                            ((len ushr 8) and 0xFF).toByte(),
-                            (len and 0xFF).toByte()
-                        )
-                        else -> {
-                            val b = ByteArray(10)
-                            b[0] = (0x80 or opcode).toByte()
-                            b[1] = 127.toByte()
-                            ByteBuffer.wrap(b, 2, 8).order(ByteOrder.BIG_ENDIAN).putLong(len.toLong())
-                            b
+            val len = payload.size
+            if (opcode == 0x2 && len > 0) {
+                inFlightBytes.addAndGet(len.toLong())
+            }
+            return try {
+                synchronized(writeLock) {
+                    if (!isOpen()) return@synchronized false
+                    try {
+                        val header = when {
+                            len < 126 -> byteArrayOf(
+                                (0x80 or opcode).toByte(),
+                                len.toByte()
+                            )
+                            len <= 65535 -> byteArrayOf(
+                                (0x80 or opcode).toByte(),
+                                126.toByte(),
+                                ((len ushr 8) and 0xFF).toByte(),
+                                (len and 0xFF).toByte()
+                            )
+                            else -> {
+                                val b = ByteArray(10)
+                                b[0] = (0x80 or opcode).toByte()
+                                b[1] = 127.toByte()
+                                ByteBuffer.wrap(b, 2, 8).order(ByteOrder.BIG_ENDIAN).putLong(len.toLong())
+                                b
+                            }
                         }
+                        out.write(header)
+                        if (len > 0) {
+                            out.write(payload)
+                        }
+                        out.flush()
+                        if (opcode == 0x2 && len > 0) {
+                            sentBytes.addAndGet(len.toLong())
+                            val now = System.currentTimeMillis()
+                            lastSendAtMs.set(now)
+                            val wb = winBytes.addAndGet(len.toLong())
+                            val elapsed = (now - winStartMs.get()).coerceAtLeast(120L)
+                            currentBps.set((wb * 1000L) / elapsed)
+                            if (elapsed >= 2000L) {
+                                winStartMs.set(now)
+                                winBytes.set(0L)
+                            }
+                        }
+                        true
+                    } catch (_: Throwable) {
+                        close()
+                        false
                     }
-                    out.write(header)
-                    if (len > 0) {
-                        out.write(payload)
-                    }
-                    out.flush()
-                    if (opcode == 0x2) {
-                        sentBytes.addAndGet(len.toLong())
-                    }
-                    true
-                } catch (_: Throwable) {
-                    close()
-                    false
+                }
+            } finally {
+                if (opcode == 0x2 && len > 0) {
+                    inFlightBytes.addAndGet(-len.toLong())
                 }
             }
         }
@@ -188,10 +218,16 @@ class P2pLanNode(
     private val ioExecutor = Executors.newCachedThreadPool { r ->
         Thread(r, "SyncBridge-P2pIo").apply { isDaemon = true }
     }
+    private val hostWriteExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SyncBridge-P2pHostTx").apply { isDaemon = true }
+    }
     private val scheduler = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "SyncBridge-P2pTimer").apply { isDaemon = true }
     }
     private var beaconTask: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var cachedLocalIp: String? = null
 
     private val discoveredMap = ConcurrentHashMap<String, DiscoveredLanEntry>()
     private val controlClients = ConcurrentHashMap<String, WsServerConnection>()
@@ -206,12 +242,15 @@ class P2pLanNode(
         override fun getLaneSnapshots(): List<LaneStatusSnapshot> = synchronized(laneLock) {
             (0 until LANE_COUNT).map { idx ->
                 val conn = hostDataLanes[idx]
+                val q = conn?.inFlightBytes?.get()?.coerceAtLeast(0L) ?: 0L
                 LaneStatusSnapshot(
                     laneIndex = idx,
                     open = conn?.isOpen() == true,
-                    queueBytes = 0L,
+                    queueBytes = q,
                     totalSentBytes = conn?.sentBytes?.get() ?: 0L,
-                    congested = false
+                    congested = q >= DataLaneManager.HIGH_WATER_PER_LANE,
+                    bytesPerSec = conn?.currentBytesPerSec() ?: 0L,
+                    capacityBytes = DataLaneManager.HIGH_WATER_PER_LANE
                 )
             }
         }
@@ -249,9 +288,11 @@ class P2pLanNode(
         startUdpDiscovery()
         startNsdDiscovery()
 
+        ioExecutor.execute { refreshCachedLocalIp() }
         beaconTask = scheduler.scheduleAtFixedRate({
             if (!running.get()) return@scheduleAtFixedRate
             try {
+                refreshCachedLocalIp()
                 sendUdpAnnounce("announce")
                 pruneExpiredPeers()
             } catch (_: Throwable) {
@@ -275,6 +316,7 @@ class P2pLanNode(
         if (!running.get()) return
         ioExecutor.execute {
             try {
+                refreshCachedLocalIp()
                 sendUdpAnnounce("announce")
                 sendUdpProbe()
             } catch (_: Throwable) {
@@ -283,29 +325,65 @@ class P2pLanNode(
     }
 
     fun sendHostControlJson(connId: String?, obj: JSONObject): Boolean {
-        if (connId.isNullOrEmpty()) return false
+        if (connId.isNullOrEmpty() || !running.get() || hostWriteExecutor.isShutdown) return false
+        val text = obj.toString()
         val conn = controlClients[connId] ?: return false
-        return conn.sendText(obj.toString())
+        if (!conn.isOpen()) return false
+        try {
+            hostWriteExecutor.execute {
+                try {
+                    val target = controlClients[connId]
+                    if (target != null && target.isOpen()) {
+                        target.sendText(text)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+        return true
     }
 
     fun closeHostControlConnection(connId: String?) {
         if (connId.isNullOrEmpty()) return
-        controlClients.remove(connId)?.close()
+        val removed = controlClients.remove(connId) ?: return
+        if (hostWriteExecutor.isShutdown) {
+            try { removed.close() } catch (_: Throwable) {}
+            return
+        }
+        try {
+            hostWriteExecutor.execute {
+                try {
+                    removed.close()
+                } catch (_: Throwable) {
+                }
+            }
+        } catch (_: Throwable) {
+            try { removed.close() } catch (_: Throwable) {}
+        }
     }
 
-    fun getLocalIpv4Address(): String? {
-        return try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
+    fun getLocalIpv4Address(): String? = cachedLocalIp
+
+    private fun refreshCachedLocalIp(): String? {
+        val ip = try {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
             var fallback: String? = null
-            for (nif in interfaces) {
-                if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
-                val addrs = nif.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        val ip = addr.hostAddress ?: continue
-                        if (addr.isSiteLocalAddress) return ip
-                        if (fallback == null) fallback = ip
+            if (interfaces != null) {
+                for (nif in interfaces) {
+                    if (!nif.isUp || nif.isLoopback || nif.isVirtual) continue
+                    val addrs = nif.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val hostIp = addr.hostAddress ?: continue
+                            if (addr.isSiteLocalAddress) {
+                                cachedLocalIp = hostIp
+                                return hostIp
+                            }
+                            if (fallback == null) fallback = hostIp
+                        }
                     }
                 }
             }
@@ -313,6 +391,8 @@ class P2pLanNode(
         } catch (_: Throwable) {
             null
         }
+        cachedLocalIp = ip
+        return ip
     }
 
     fun stop() {
@@ -320,21 +400,40 @@ class P2pLanNode(
         beaconTask?.cancel(true)
         beaconTask = null
 
-        try {
-            sendUdpAnnounce("bye")
-        } catch (_: Throwable) {
+        val udpRef = udpSocket
+        udpSocket = null
+        ioExecutor.execute {
+            try {
+                if (udpRef != null && !udpRef.isClosed && listeningPort > 0) {
+                    val payload = JSONObject().apply {
+                        put("magic", BEACON_MAGIC)
+                        put("type", "bye")
+                        put("peerId", selfPeerId)
+                        put("deviceId", deviceId)
+                    }.toString().toByteArray(Charsets.UTF_8)
+                    broadcastUdpBytes(udpRef, payload)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try {
+                    udpRef?.close()
+                } catch (_: Throwable) {
+                }
+            }
         }
 
         stopNsd()
-        try {
-            udpSocket?.close()
-        } catch (_: Throwable) {
-        }
-        udpSocket = null
 
-        hostDataLaneBridge.disconnectLanes()
-        for (c in controlClients.values) c.close()
-        controlClients.clear()
+        hostWriteExecutor.execute {
+            hostDataLaneBridge.disconnectLanes()
+            for (c in controlClients.values) {
+                try {
+                    c.close()
+                } catch (_: Throwable) {
+                }
+            }
+            controlClients.clear()
+        }
 
         try {
             serverSocket?.close()
@@ -356,6 +455,7 @@ class P2pLanNode(
     fun shutdown() {
         stop()
         scheduler.shutdownNow()
+        hostWriteExecutor.shutdown()
         ioExecutor.shutdownNow()
     }
 
@@ -472,7 +572,10 @@ class P2pLanNode(
                     onHostControlClosed(connId)
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get() && t !is EOFException) {
+                onLog("P2Pソケット受信エラー: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
+            }
             try {
                 socket.close()
             } catch (_: Throwable) {
@@ -535,6 +638,7 @@ class P2pLanNode(
                 }
 
                 if (payloadLen < 0 || payloadLen > 128L * 1024L * 1024L) {
+                    onLog("P2P不正フレーム長検出 (len=$payloadLen, lane=$laneIdx)")
                     break
                 }
 
@@ -575,7 +679,10 @@ class P2pLanNode(
                     }
                 }
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (running.get() && conn.isOpen() && t !is EOFException) {
+                onLog("P2P WebSocket受信例外 (${if (isDataLane) "data-$laneIdx" else "ctrl"}): ${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
+            }
         } finally {
             conn.close()
         }
@@ -588,10 +695,14 @@ class P2pLanNode(
         opcode: Int,
         payload: ByteArray
     ) {
-        if (opcode == 0x2 || isDataLane) {
-            onHostDataBinary(laneIdx, payload)
-        } else if (opcode == 0x1) {
-            onHostControlMessage(connId, String(payload, Charsets.UTF_8))
+        try {
+            if (opcode == 0x2 || isDataLane) {
+                onHostDataBinary(laneIdx, payload)
+            } else if (opcode == 0x1) {
+                onHostControlMessage(connId, String(payload, Charsets.UTF_8))
+            }
+        } catch (t: Throwable) {
+            onLog("P2Pメッセージ処理例外 (${if (isDataLane) "data-$laneIdx" else "ctrl"}): ${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
         }
     }
 
@@ -808,40 +919,43 @@ class P2pLanNode(
                             override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
 
                             override fun onServiceResolved(resolved: NsdServiceInfo) {
-                                val attrs = resolved.attributes ?: emptyMap()
-                                val remoteDeviceId = attrs["deviceId"]?.let { String(it, Charsets.UTF_8) } ?: ""
-                                if (remoteDeviceId == deviceId) return
-                                val remotePeerId = attrs["peerId"]?.let { String(it, Charsets.UTF_8) }
-                                    ?.takeIf { it.isNotEmpty() }
-                                    ?: "p2p:${remoteDeviceId.ifEmpty { resolved.serviceName }}"
-                                val host = cleanIpAddress(resolved.host?.hostAddress) ?: return
-                                val port = resolved.port
-                                if (port <= 0) return
+                                try {
+                                    val attrs = resolved.attributes ?: emptyMap()
+                                    val remoteDeviceId = attrs["deviceId"]?.let { String(it, Charsets.UTF_8) } ?: ""
+                                    if (remoteDeviceId == deviceId) return
+                                    val remotePeerId = attrs["peerId"]?.let { String(it, Charsets.UTF_8) }
+                                        ?.takeIf { it.isNotEmpty() }
+                                        ?: "p2p:${remoteDeviceId.ifEmpty { resolved.serviceName }}"
+                                    val host = cleanIpAddress(resolved.host?.hostAddress) ?: return
+                                    val port = resolved.port
+                                    if (port <= 0) return
 
-                                val name = attrs["deviceName"]?.let { String(it, Charsets.UTF_8) }
-                                    ?: resolved.serviceName
-                                val role = DeviceRole.fromWire(
-                                    attrs["role"]?.let { String(it, Charsets.UTF_8) }
-                                )
+                                    val name = attrs["deviceName"]?.let { String(it, Charsets.UTF_8) }
+                                        ?: resolved.serviceName
+                                    val role = DeviceRole.fromWire(
+                                        attrs["role"]?.let { String(it, Charsets.UTF_8) }
+                                    )
 
-                                val existing = discoveredMap[remotePeerId]?.peer
-                                val peer = PeerInfo(
-                                    id = remotePeerId,
-                                    deviceId = remoteDeviceId.takeIf { it.isNotEmpty() },
-                                    role = existing?.role ?: role,
-                                    deviceName = existing?.deviceName ?: name,
-                                    folderName = existing?.folderName,
-                                    storageMode = existing?.storageMode ?: "saf-native",
-                                    ready = existing?.ready ?: false,
-                                    fileCount = existing?.fileCount,
-                                    totalBytes = existing?.totalBytes,
-                                    busy = existing?.busy ?: false,
-                                    transport = PeerTransport.P2P_LAN,
-                                    host = host,
-                                    port = port
-                                )
-                                discoveredMap[remotePeerId] = DiscoveredLanEntry(peer, System.currentTimeMillis())
-                                emitPeers()
+                                    val existing = discoveredMap[remotePeerId]?.peer
+                                    val peer = PeerInfo(
+                                        id = remotePeerId,
+                                        deviceId = remoteDeviceId.takeIf { it.isNotEmpty() },
+                                        role = existing?.role ?: role,
+                                        deviceName = existing?.deviceName ?: name,
+                                        folderName = existing?.folderName,
+                                        storageMode = existing?.storageMode ?: "saf-native",
+                                        ready = existing?.ready ?: false,
+                                        fileCount = existing?.fileCount,
+                                        totalBytes = existing?.totalBytes,
+                                        busy = existing?.busy ?: false,
+                                        transport = PeerTransport.P2P_LAN,
+                                        host = host,
+                                        port = port
+                                    )
+                                    discoveredMap[remotePeerId] = DiscoveredLanEntry(peer, System.currentTimeMillis())
+                                    emitPeers()
+                                } catch (_: Throwable) {
+                                }
                             }
                         })
                     } catch (_: Throwable) {
@@ -849,15 +963,18 @@ class P2pLanNode(
                 }
 
                 override fun onServiceLost(service: NsdServiceInfo) {
-                    val lostName = service.serviceName
-                    var changed = false
-                    for ((k, entry) in discoveredMap.entries) {
-                        if (entry.peer.deviceName == lostName) {
-                            discoveredMap.remove(k)
-                            changed = true
+                    try {
+                        val lostName = service.serviceName
+                        var changed = false
+                        for ((k, entry) in discoveredMap.entries) {
+                            if (entry.peer.deviceName == lostName) {
+                                discoveredMap.remove(k)
+                                changed = true
+                            }
                         }
+                        if (changed) emitPeers()
+                    } catch (_: Throwable) {
                     }
-                    if (changed) emitPeers()
                 }
             }
             nsdDiscoveryListener = discListener

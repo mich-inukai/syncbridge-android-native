@@ -10,6 +10,11 @@ import com.syncbridge.nativeapp.protocol.SyncOptions
 import com.syncbridge.nativeapp.protocol.SyncScope
 import kotlin.math.abs
 
+data class DiffComputationResult(
+    val summary: DiffSummary,
+    val ambiguousPaths: List<String>
+)
+
 /**
  * Pure in-memory differential planner and folder-tree builder.
  * Never touches storage I/O during UI tree construction.
@@ -43,13 +48,13 @@ object DiffAndTreeEngine {
         }
     }
 
-    fun computeDifferentialPlan(
+    fun computeDifferentialPlanWithAmbiguous(
         sourceFiles: List<FileEntryMeta>,
         destFiles: List<FileEntryMeta>,
         destManifest: Map<String, ManifestEntry>,
         options: SyncOptions,
         scope: SyncScope? = null
-    ): DiffSummary {
+    ): DiffComputationResult {
         val scopedSource = filterByScope(sourceFiles, scope).filter {
             !options.skipHiddenFiles || !isHiddenRelativePath(it.relativePath)
         }
@@ -59,6 +64,7 @@ object DiffAndTreeEngine {
         }
 
         val items = ArrayList<DiffItem>(scopedSource.size)
+        val ambiguousPaths = ArrayList<String>()
         var totalSourceBytes = 0L
         var newCount = 0
         var updatedCount = 0
@@ -94,13 +100,16 @@ object DiffAndTreeEngine {
             }
 
             val sizeMatches = dst.size == src.size
-            val manifestMatches = man != null &&
-                man.sourceSize == src.size &&
-                abs(man.sourceLastModified - src.lastModified) <= MTIME_TOLERANCE_MS &&
-                dst.size == man.destSize
-            val rawMtimeMatches = abs(dst.lastModified - src.lastModified) <= MTIME_TOLERANCE_MS
+            val manifestHash = if (
+                man != null &&
+                man.destSize == dst.size &&
+                abs(man.destLastModifiedAtBackup - dst.lastModified) <= MTIME_TOLERANCE_MS &&
+                !man.sourceHash.isNullOrEmpty()
+            ) man.sourceHash else null
+            val destKnownHash = dst.hash?.takeIf { it.isNotEmpty() } ?: manifestHash
+            val hashMatches = !src.hash.isNullOrEmpty() && !destKnownHash.isNullOrEmpty() && src.hash == destKnownHash
 
-            if (sizeMatches && (manifestMatches || rawMtimeMatches)) {
+            if (sizeMatches && hashMatches) {
                 unchangedCount++
                 bytesSaved += src.size
                 items.add(
@@ -111,11 +120,14 @@ object DiffAndTreeEngine {
                         sourceSize = src.size,
                         sourceLastModified = src.lastModified,
                         destSize = dst.size,
-                        sourceHash = man?.sourceHash ?: src.hash,
-                        reason = if (manifestMatches) "記録済みマニフェスト一致（スキップ）" else "サイズ・更新日時一致（スキップ）"
+                        sourceHash = src.hash,
+                        reason = "ファイル名・サイズ・SHA-256 ハッシュが一致（スキップ）"
                     )
                 )
             } else {
+                if (options.verifyHashOnMtimeMismatch && sizeMatches && (src.hash.isNullOrEmpty() || destKnownHash.isNullOrEmpty())) {
+                    ambiguousPaths.add(src.relativePath)
+                }
                 updatedCount++
                 transferFileCount++
                 bytesToTransfer += src.size
@@ -128,7 +140,11 @@ object DiffAndTreeEngine {
                         sourceLastModified = src.lastModified,
                         destSize = dst.size,
                         sourceHash = src.hash,
-                        reason = if (!sizeMatches) "サイズ変更 (${dst.size} → ${src.size})" else "更新日時変更"
+                        reason = when {
+                            !sizeMatches -> "サイズ不一致 (${dst.size} → ${src.size})"
+                            src.hash.isNullOrEmpty() || destKnownHash.isNullOrEmpty() -> "ハッシュ照合対象（未一致のためコピー対象）"
+                            else -> "SHA-256 ハッシュ不一致のため再コピー"
+                        }
                     )
                 )
             }
@@ -154,8 +170,9 @@ object DiffAndTreeEngine {
             }
         }
 
-        return DiffSummary(
+        val summary = DiffSummary(
             totalSourceFiles = scopedSource.size,
+            candidateFiles = scopedSource.size,
             totalSourceBytes = totalSourceBytes,
             newCount = newCount,
             updatedCount = updatedCount,
@@ -166,7 +183,16 @@ object DiffAndTreeEngine {
             bytesSaved = bytesSaved,
             items = items
         )
+        return DiffComputationResult(summary, ambiguousPaths)
     }
+
+    fun computeDifferentialPlan(
+        sourceFiles: List<FileEntryMeta>,
+        destFiles: List<FileEntryMeta>,
+        destManifest: Map<String, ManifestEntry>,
+        options: SyncOptions,
+        scope: SyncScope? = null
+    ): DiffSummary = computeDifferentialPlanWithAmbiguous(sourceFiles, destFiles, destManifest, options, scope).summary
 
     /**
      * Aggregates files into top-2-level folder summary nodes purely in memory

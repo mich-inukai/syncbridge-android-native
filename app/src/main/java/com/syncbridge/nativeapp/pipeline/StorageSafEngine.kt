@@ -19,8 +19,8 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
-import java.util.Collections
 import java.util.LinkedHashMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
@@ -54,6 +54,18 @@ class StorageSafEngine(
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
 
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
+
+        fun bytesToHex(bytes: ByteArray): String {
+            val out = CharArray(bytes.size * 2)
+            for (i in bytes.indices) {
+                val v = bytes[i].toInt() and 0xFF
+                out[i * 2] = HEX_CHARS[v ushr 4]
+                out[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+            }
+            return String(out)
+        }
+
         fun hasAllFilesAccess(context: Context): Boolean {
             return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 Environment.isExternalStorageManager()
@@ -67,36 +79,68 @@ class StorageSafEngine(
     }
 
     private val contentResolver: ContentResolver = appContext.contentResolver
-    private val rootDocId: String = DocumentsContract.getTreeDocumentId(treeUri)
+    private val rootDocId: String = try {
+        DocumentsContract.getTreeDocumentId(treeUri)
+    } catch (_: Throwable) {
+        treeUri.lastPathSegment ?: ""
+    }
     private val directRootDir: File? = resolveDirectRootDir()
     private val dirCreateLock = Any()
+    private val dirCacheLock = Any()
+    private val fileCacheLock = Any()
 
     val ioMode: StorageIoMode =
         if (directRootDir != null) StorageIoMode.DIRECT_POSIX else StorageIoMode.SAF_BINDER
 
-    private val dirIdCache: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(512, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-                return size > MAX_DIR_CACHE_ENTRIES
-            }
+    private val dirIdCache = object : LinkedHashMap<String, String>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_DIR_CACHE_ENTRIES
         }
-    )
+    }
 
-    private val fileIdCache: MutableMap<String, String> = Collections.synchronizedMap(
-        object : LinkedHashMap<String, String>(1024, 0.75f, true) {
-            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
-                return size > MAX_FILE_CACHE_ENTRIES
-            }
+    private val fileIdCache = object : LinkedHashMap<String, String>(1024, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+            return size > MAX_FILE_CACHE_ENTRIES
         }
-    )
+    }
 
     init {
-        dirIdCache[""] = rootDocId
+        synchronized(dirCacheLock) {
+            dirIdCache[""] = rootDocId
+        }
+    }
+
+    private fun getCachedDirId(key: String): String? = synchronized(dirCacheLock) { dirIdCache[key] }
+    private fun putCachedDirId(key: String, id: String) = synchronized(dirCacheLock) { dirIdCache[key] = id }
+    private fun getCachedFileId(key: String): String? = synchronized(fileCacheLock) { fileIdCache[key] }
+    private fun putCachedFileId(key: String, id: String) = synchronized(fileCacheLock) { fileIdCache[key] = id }
+    private fun removeCachedFileId(key: String) = synchronized(fileCacheLock) { fileIdCache.remove(key) }
+
+    fun matchesTreeAndMode(uri: Uri, expectedAllFilesAccess: Boolean): Boolean {
+        if (treeUri != uri) return false
+        val expectedDirect = expectedAllFilesAccess && directRootDir != null
+        val currentlyDirect = ioMode == StorageIoMode.DIRECT_POSIX
+        return if (expectedAllFilesAccess) {
+            currentlyDirect || resolveDirectRootDir() == null
+        } else {
+            !currentlyDirect
+        }
+    }
+
+    fun clearCaches() {
+        synchronized(dirCacheLock) {
+            dirIdCache.clear()
+            dirIdCache[""] = rootDocId
+        }
+        synchronized(fileCacheLock) {
+            fileIdCache.clear()
+        }
     }
 
     @Suppress("DEPRECATION")
     private fun resolveDirectRootDir(): File? {
         if (!hasAllFilesAccess(appContext)) return null
+        if (rootDocId.isEmpty()) return null
         val authority = treeUri.authority ?: return null
         if (authority != "com.android.externalstorage.documents") return null
         val colon = rootDocId.indexOf(':')
@@ -134,66 +178,89 @@ class StorageSafEngine(
 
     fun getRootFolderName(): String {
         directRootDir?.let { dir ->
-            val n = dir.name
+            val n = try { dir.name } catch (_: Throwable) { null }
             if (!n.isNullOrBlank()) return n
         }
-        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
-        contentResolver.query(
-            docUri,
-            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val name = cursor.getString(0)
-                if (!name.isNullOrBlank()) return name
+        if (rootDocId.isNotEmpty()) {
+            try {
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+                contentResolver.query(
+                    docUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val name = cursor.getString(0)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            } catch (_: Throwable) {
             }
         }
-        return rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Folder" }
+        return rootDocId.substringAfterLast(':').substringAfterLast('/').ifBlank {
+            treeUri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.ifBlank { "Folder" } ?: "Folder"
+        }
     }
 
     fun scanAllFiles(
         skipHidden: Boolean = true,
+        isCancelled: () -> Boolean = { false },
         onBatch: ((Int, Long) -> Unit)? = null
     ): List<FileEntryMeta> {
         val direct = directRootDir
         if (direct != null) {
-            return scanAllFilesDirectPosix(direct, skipHidden, onBatch)
+            return scanAllFilesDirectPosix(direct, skipHidden, isCancelled, onBatch)
         }
-        return scanAllFilesSaf(skipHidden, onBatch)
+        return scanAllFilesSaf(skipHidden, isCancelled, onBatch)
     }
 
     /**
-     * Multi-threaded native POSIX directory scanner (zero Binder IPC overhead).
+     * Multi-threaded native POSIX directory scanner (zero Binder IPC overhead)
+     * with symlink cycle protection and cooperative cancellation.
      */
     private fun scanAllFilesDirectPosix(
         rootDir: File,
         skipHidden: Boolean,
+        isCancelled: () -> Boolean,
         onBatch: ((Int, Long) -> Unit)?
     ): List<FileEntryMeta> {
         val collected = ConcurrentLinkedQueue<FileEntryMeta>()
         val count = AtomicInteger(0)
         val totalBytes = AtomicLong(0L)
-        val topChildren = rootDir.listFiles() ?: return emptyList()
+        val visitedCanonicalDirs = ConcurrentHashMap.newKeySet<String>()
+        try {
+            visitedCanonicalDirs.add(rootDir.canonicalPath)
+        } catch (_: Throwable) {
+        }
+
+        val topChildren = try { rootDir.listFiles() } catch (_: Throwable) { null } ?: return emptyList()
 
         val subDirs = ArrayList<Pair<String, File>>()
         for (child in topChildren) {
-            val name = child.name
+            if (isCancelled()) return emptyList()
+            val name = child.name ?: continue
             if (name == MANIFEST_NAME) continue
             if (skipHidden && name.startsWith(".")) continue
-            if (child.isDirectory) {
-                subDirs.add(name to child)
-            } else if (child.isFile) {
-                val len = child.length()
-                collected.add(FileEntryMeta(name, len, child.lastModified()))
-                val c = count.incrementAndGet()
-                val tb = totalBytes.addAndGet(len)
-                if (c % 500 == 0) onBatch?.invoke(c, tb)
+            try {
+                if (child.isDirectory) {
+                    val canon = try { child.canonicalPath } catch (_: Throwable) { child.absolutePath }
+                    if (visitedCanonicalDirs.add(canon)) {
+                        subDirs.add(name to child)
+                    }
+                } else if (child.isFile) {
+                    val len = child.length()
+                    collected.add(FileEntryMeta(name, len, child.lastModified()))
+                    val c = count.incrementAndGet()
+                    val tb = totalBytes.addAndGet(len)
+                    if (c % 500 == 0) onBatch?.invoke(c, tb)
+                }
+            } catch (_: Throwable) {
             }
         }
 
-        if (subDirs.isNotEmpty()) {
+        if (subDirs.isNotEmpty() && !isCancelled()) {
             val workerCount = subDirs.size.coerceIn(1, 4)
             val pool = Executors.newFixedThreadPool(workerCount) { r ->
                 Thread(r, "SyncBridge-PosixScan").apply { isDaemon = true }
@@ -206,27 +273,35 @@ class StorageSafEngine(
                 pool.execute {
                     try {
                         val localStack = ArrayDeque<Pair<String, File>>()
-                        while (true) {
+                        while (!isCancelled()) {
                             val item = localStack.removeFirstOrNull() ?: dirQueue.poll() ?: break
                             val (prefix, dir) = item
-                            val children = dir.listFiles() ?: continue
+                            val children = try { dir.listFiles() } catch (_: Throwable) { null } ?: continue
                             for (f in children) {
-                                val fname = f.name
+                                if (isCancelled()) break
+                                val fname = f.name ?: continue
                                 if (fname == MANIFEST_NAME) continue
                                 if (skipHidden && fname.startsWith(".")) continue
                                 val rel = "$prefix/$fname"
-                                if (f.isDirectory) {
-                                    if (dirQueue.size < 64) dirQueue.offer(rel to f)
-                                    else localStack.addFirst(rel to f)
-                                } else if (f.isFile) {
-                                    val len = f.length()
-                                    collected.add(FileEntryMeta(rel, len, f.lastModified()))
-                                    val c = count.incrementAndGet()
-                                    val tb = totalBytes.addAndGet(len)
-                                    if (c % 500 == 0) onBatch?.invoke(c, tb)
+                                try {
+                                    if (f.isDirectory) {
+                                        val canon = try { f.canonicalPath } catch (_: Throwable) { f.absolutePath }
+                                        if (visitedCanonicalDirs.add(canon)) {
+                                            if (dirQueue.size < 64) dirQueue.offer(rel to f)
+                                            else localStack.addFirst(rel to f)
+                                        }
+                                    } else if (f.isFile) {
+                                        val len = f.length()
+                                        collected.add(FileEntryMeta(rel, len, f.lastModified()))
+                                        val c = count.incrementAndGet()
+                                        val tb = totalBytes.addAndGet(len)
+                                        if (c % 500 == 0) onBatch?.invoke(c, tb)
+                                    }
+                                } catch (_: Throwable) {
                                 }
                             }
                         }
+                    } catch (_: Throwable) {
                     } finally {
                         activeWorkers.decrementAndGet()
                         latch.countDown()
@@ -234,12 +309,16 @@ class StorageSafEngine(
                 }
             }
             try {
-                latch.await()
+                while (!latch.await(120, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (isCancelled()) break
+                }
+            } catch (_: InterruptedException) {
             } finally {
-                pool.shutdown()
+                if (isCancelled()) pool.shutdownNow() else pool.shutdown()
             }
         }
 
+        if (isCancelled()) return emptyList()
         val sorted = collected.toMutableList()
         sorted.sortBy { it.relativePath }
         onBatch?.invoke(sorted.size, totalBytes.get())
@@ -251,80 +330,102 @@ class StorageSafEngine(
      */
     private fun scanAllFilesSaf(
         skipHidden: Boolean,
+        isCancelled: () -> Boolean,
         onBatch: ((Int, Long) -> Unit)?
     ): List<FileEntryMeta> {
-        dirIdCache.clear()
-        fileIdCache.clear()
-        dirIdCache[""] = rootDocId
+        if (rootDocId.isEmpty()) return emptyList()
+        synchronized(dirCacheLock) {
+            dirIdCache.clear()
+            dirIdCache[""] = rootDocId
+        }
+        synchronized(fileCacheLock) {
+            fileIdCache.clear()
+        }
 
         val results = ArrayList<FileEntryMeta>(1024)
         val queue = ArrayDeque<Pair<String, String>>()
+        val visitedDocIds = HashSet<String>()
+        visitedDocIds.add(rootDocId)
         queue.add("" to rootDocId)
         var totalBytes = 0L
 
-        while (queue.isNotEmpty()) {
+        while (queue.isNotEmpty() && !isCancelled()) {
             val (prefix, parentDocId) = queue.removeFirst()
-            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-            contentResolver.query(childrenUri, SCAN_PROJECTION, null, null, null)?.use { cursor ->
-                val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-                val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-                val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                val idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-                val idxMtime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+            try {
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                contentResolver.query(childrenUri, SCAN_PROJECTION, null, null, null)?.use { cursor ->
+                    val idxId = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val idxName = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val idxMime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val idxSize = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    val idxMtime = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-                while (cursor.moveToNext()) {
-                    val docId = if (idxId >= 0) cursor.getString(idxId) ?: continue else continue
-                    val name = if (idxName >= 0) cursor.getString(idxName) ?: continue else continue
-                    if (name == MANIFEST_NAME) continue
-                    if (skipHidden && name.startsWith(".")) continue
-                    val mime = if (idxMime >= 0) cursor.getString(idxMime) ?: "" else ""
-                    val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
+                    while (cursor.moveToNext() && !isCancelled()) {
+                        try {
+                            val docId = if (idxId >= 0) cursor.getString(idxId) ?: continue else continue
+                            val name = if (idxName >= 0) cursor.getString(idxName) ?: continue else continue
+                            if (name == MANIFEST_NAME) continue
+                            if (skipHidden && name.startsWith(".")) continue
+                            val mime = if (idxMime >= 0) cursor.getString(idxMime) ?: "" else ""
+                            val relPath = if (prefix.isEmpty()) name else "$prefix/$name"
 
-                    if (mime == DIR_MIME) {
-                        dirIdCache[relPath] = docId
-                        queue.add(relPath to docId)
-                    } else {
-                        val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L
-                        val mtime = if (idxMtime >= 0 && !cursor.isNull(idxMtime)) cursor.getLong(idxMtime) else 0L
-                        fileIdCache[relPath] = docId
-                        results.add(FileEntryMeta(relativePath = relPath, size = size, lastModified = mtime))
-                        totalBytes += size
-                        if (results.size % 500 == 0) {
-                            onBatch?.invoke(results.size, totalBytes)
+                            if (mime == DIR_MIME) {
+                                if (visitedDocIds.add(docId)) {
+                                    putCachedDirId(relPath, docId)
+                                    queue.add(relPath to docId)
+                                }
+                            } else {
+                                val size = if (idxSize >= 0 && !cursor.isNull(idxSize)) cursor.getLong(idxSize) else 0L
+                                val mtime = if (idxMtime >= 0 && !cursor.isNull(idxMtime)) cursor.getLong(idxMtime) else 0L
+                                putCachedFileId(relPath, docId)
+                                results.add(FileEntryMeta(relativePath = relPath, size = size, lastModified = mtime))
+                                totalBytes += size
+                                if (results.size % 500 == 0) {
+                                    onBatch?.invoke(results.size, totalBytes)
+                                }
+                            }
+                        } catch (_: Throwable) {
                         }
                     }
                 }
+            } catch (_: Throwable) {
+                // Skip individual unreadable subfolders or transient DocumentProvider errors
             }
         }
 
+        if (isCancelled()) return emptyList()
         results.sortBy { it.relativePath }
         onBatch?.invoke(results.size, totalBytes)
         return results
     }
 
     private fun findChildDocId(parentDocId: String, childName: String): Pair<String, String>? {
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
-        contentResolver.query(
-            childrenUri,
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE
-            ),
-            null,
-            null,
-            null
-        )?.use { cursor ->
-            while (cursor.moveToNext()) {
-                val id = cursor.getString(0) ?: continue
-                val name = cursor.getString(1) ?: continue
-                if (name == childName) {
-                    val mime = cursor.getString(2) ?: ""
-                    return id to mime
+        return try {
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+            contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getString(0) ?: continue
+                    val name = cursor.getString(1) ?: continue
+                    if (name == childName) {
+                        val mime = cursor.getString(2) ?: ""
+                        return id to mime
+                    }
                 }
             }
+            null
+        } catch (_: Throwable) {
+            null
         }
-        return null
     }
 
     private fun ensureParentDirDocId(segments: List<String>): String {
@@ -334,14 +435,14 @@ class StorageSafEngine(
             var key = ""
             for (seg in segments) {
                 key = if (key.isEmpty()) seg else "$key/$seg"
-                val cached = dirIdCache[key]
+                val cached = getCachedDirId(key)
                 if (cached != null) {
                     currentDocId = cached
                     continue
                 }
                 val found = findChildDocId(currentDocId, seg)
                 if (found != null && found.second == DIR_MIME) {
-                    dirIdCache[key] = found.first
+                    putCachedDirId(key, found.first)
                     currentDocId = found.first
                     continue
                 }
@@ -349,7 +450,7 @@ class StorageSafEngine(
                 val createdUri = DocumentsContract.createDocument(contentResolver, parentUri, DIR_MIME, seg)
                     ?: throw IllegalStateException("フォルダ作成に失敗しました: $key")
                 val createdId = DocumentsContract.getDocumentId(createdUri)
-                dirIdCache[key] = createdId
+                putCachedDirId(key, createdId)
                 currentDocId = createdId
             }
             return currentDocId
@@ -357,7 +458,7 @@ class StorageSafEngine(
     }
 
     private fun resolveExistingFileDocId(relativePath: String): String? {
-        fileIdCache[relativePath]?.let { return it }
+        getCachedFileId(relativePath)?.let { return it }
         val parts = relativePath.split('/').filter { it.isNotEmpty() }
         if (parts.isEmpty()) return null
         val fileName = parts.last()
@@ -366,19 +467,19 @@ class StorageSafEngine(
         for (i in 0 until parts.size - 1) {
             val seg = parts[i]
             key = if (key.isEmpty()) seg else "$key/$seg"
-            val cached = dirIdCache[key]
+            val cached = getCachedDirId(key)
             if (cached != null) {
                 currentDocId = cached
             } else {
                 val found = findChildDocId(currentDocId, seg) ?: return null
                 if (found.second != DIR_MIME) return null
-                dirIdCache[key] = found.first
+                putCachedDirId(key, found.first)
                 currentDocId = found.first
             }
         }
         val child = findChildDocId(currentDocId, fileName) ?: return null
         if (child.second == DIR_MIME) return null
-        fileIdCache[relativePath] = child.first
+        putCachedFileId(relativePath, child.first)
         return child.first
     }
 
@@ -409,11 +510,11 @@ class StorageSafEngine(
         val fileName = parts.last()
         val parentDocId = ensureParentDirDocId(parts.dropLast(1))
 
-        val existingDocId = fileIdCache[relativePath] ?: findChildDocId(parentDocId, fileName)
+        val existingDocId = getCachedFileId(relativePath) ?: findChildDocId(parentDocId, fileName)
             ?.takeIf { it.second != DIR_MIME }?.first
 
         val targetDocId = if (existingDocId != null) {
-            fileIdCache[relativePath] = existingDocId
+            putCachedFileId(relativePath, existingDocId)
             existingDocId
         } else {
             val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
@@ -424,7 +525,7 @@ class StorageSafEngine(
                 fileName
             ) ?: throw IllegalStateException("ファイル作成に失敗しました: $relativePath")
             val createdId = DocumentsContract.getDocumentId(createdUri)
-            fileIdCache[relativePath] = createdId
+            putCachedFileId(relativePath, createdId)
             createdId
         }
 
@@ -433,7 +534,12 @@ class StorageSafEngine(
             ?: contentResolver.openFileDescriptor(docUri, "w")
             ?: throw IllegalStateException("FileDescriptor を開けません: $relativePath")
 
-        val fos = java.io.FileOutputStream(pfd.fileDescriptor)
+        val fos = try {
+            java.io.FileOutputStream(pfd.fileDescriptor)
+        } catch (t: Throwable) {
+            try { pfd.close() } catch (_: Throwable) {}
+            throw t
+        }
         val channel = fos.channel
         try {
             channel.truncate(0L)
@@ -473,7 +579,12 @@ class StorageSafEngine(
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
         val pfd = contentResolver.openFileDescriptor(docUri, "r")
             ?: throw IllegalStateException("読み取り用 FileDescriptor を開けません: $relativePath")
-        val fis = FileInputStream(pfd.fileDescriptor)
+        val fis = try {
+            FileInputStream(pfd.fileDescriptor)
+        } catch (t: Throwable) {
+            try { pfd.close() } catch (_: Throwable) {}
+            throw t
+        }
         val channel = fis.channel
         val handle = AutoCloseable {
             try {
@@ -503,30 +614,68 @@ class StorageSafEngine(
         return System.currentTimeMillis()
     }
 
+    fun getFileLastModified(relativePath: String, fallbackMs: Long = System.currentTimeMillis()): Long {
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null && directTarget.exists()) {
+            val mtime = try { directTarget.lastModified() } catch (_: Throwable) { 0L }
+            if (mtime > 0L) return mtime
+        }
+        val docId = resolveExistingFileDocId(relativePath)
+        if (docId != null) {
+            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            try {
+                contentResolver.query(
+                    docUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_LAST_MODIFIED),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                        val mtime = cursor.getLong(0)
+                        if (mtime > 0L) return mtime
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return fallbackMs
+    }
+
     fun deleteRelativeFile(relativePath: String): Boolean {
         val directTarget = resolveDirectChildFile(relativePath)
         if (directTarget != null && directTarget.exists()) {
-            return directTarget.delete()
+            return try { directTarget.delete() } catch (_: Throwable) { false }
         }
         val docId = resolveExistingFileDocId(relativePath) ?: return false
         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-        fileIdCache.remove(relativePath)
-        return DocumentsContract.deleteDocument(contentResolver, docUri)
+        removeCachedFileId(relativePath)
+        return try { DocumentsContract.deleteDocument(contentResolver, docUri) } catch (_: Throwable) { false }
     }
 
     /**
      * Post-write SHA-256 verification reading straight into a Direct ByteBuffer
      * and feeding MessageDigest.update(ByteBuffer) without copying to a heap byte[].
      */
-    fun computeSha256Direct(relativePath: String, pool: DirectBufferPool): Pair<Long, String> {
+    fun computeSha256Direct(
+        relativePath: String,
+        pool: DirectBufferPool,
+        expectedSizeHint: Long = 256L * 1024L,
+        isCancelled: () -> Boolean = { false }
+    ): Pair<Long, String> {
         val (handle, channel) = openReadChannel(relativePath)
         handle.use {
             val digest = MessageDigest.getInstance("SHA-256")
-            val pooled = pool.acquire(1024 * 1024)
+            val acquireCap = if (expectedSizeHint <= 0L) {
+                16 * 1024
+            } else {
+                expectedSizeHint.coerceIn(4L * 1024L, 1024L * 1024L).toInt()
+            }
+            val pooled = pool.acquire(acquireCap)
             try {
                 val direct = pooled.buffer
                 var totalRead = 0L
-                while (true) {
+                while (!isCancelled()) {
                     direct.clear()
                     val n = channel.read(direct)
                     if (n <= 0) break
@@ -534,7 +683,10 @@ class StorageSafEngine(
                     direct.flip()
                     digest.update(direct)
                 }
-                val hex = digest.digest().joinToString("") { b -> "%02x".format(b) }
+                if (isCancelled()) {
+                    throw java.util.concurrent.CancellationException("SHA-256 computation cancelled")
+                }
+                val hex = bytesToHex(digest.digest())
                 return totalRead to hex
             } finally {
                 pooled.release()
@@ -553,12 +705,16 @@ class StorageSafEngine(
                 return out
             }
         } else {
-            val found = findChildDocId(rootDocId, MANIFEST_NAME) ?: return out
-            if (found.second == DIR_MIME) return out
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.first)
-            contentResolver.openInputStream(docUri)?.bufferedReader(Charsets.UTF_8)?.use {
-                it.readText()
-            } ?: return out
+            try {
+                val found = findChildDocId(rootDocId, MANIFEST_NAME) ?: return out
+                if (found.second == DIR_MIME) return out
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.first)
+                contentResolver.openInputStream(docUri)?.bufferedReader(Charsets.UTF_8)?.use {
+                    it.readText()
+                } ?: return out
+            } catch (_: Throwable) {
+                return out
+            }
         }
 
         return try {

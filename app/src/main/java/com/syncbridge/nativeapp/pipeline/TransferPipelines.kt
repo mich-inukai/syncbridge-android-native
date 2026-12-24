@@ -11,8 +11,12 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -25,7 +29,9 @@ data class LaneStatusSnapshot(
     val open: Boolean,
     val queueBytes: Long,
     val totalSentBytes: Long,
-    val congested: Boolean
+    val congested: Boolean,
+    val bytesPerSec: Long = 0L,
+    val capacityBytes: Long = DataLaneManager.HIGH_WATER_PER_LANE
 )
 
 interface HostDataLaneBridge {
@@ -36,9 +42,10 @@ interface HostDataLaneBridge {
 }
 
 /**
- * 4 dedicated WebSocket data lanes (/ws-data?sessionId=...&deviceId=...&lane=0..3)
- * with per-lane socket queueSize() congestion tracking, plus host-bridge support for
- * direct P2P LAN sessions.
+ * 2 shared WebSocket data lanes (/ws-data?sessionId=...&deviceId=...&lane=0..1)
+ * dynamically carrying both small batched files and large streamed chunks,
+ * with per-lane socket queueSize() congestion tracking and host-bridge support
+ * for direct P2P LAN sessions.
  */
 class DataLaneManager(
     private val httpClient: OkHttpClient,
@@ -46,13 +53,17 @@ class DataLaneManager(
     private val onLog: (String) -> Unit
 ) {
     companion object {
-        const val LANE_COUNT = 4
+        const val LANE_COUNT = 2
         const val HIGH_WATER_PER_LANE = 4L * 1024L * 1024L
     }
 
     private val lanes = arrayOfNulls<WebSocket>(LANE_COUNT)
     private val laneOpen = Array(LANE_COUNT) { AtomicBoolean(false) }
     private val laneSentBytes = Array(LANE_COUNT) { AtomicLong(0L) }
+    private val laneWinStartMs = Array(LANE_COUNT) { AtomicLong(System.currentTimeMillis()) }
+    private val laneWinBytes = Array(LANE_COUNT) { AtomicLong(0L) }
+    private val laneBps = Array(LANE_COUNT) { AtomicLong(0L) }
+    private val laneLastSendAtMs = Array(LANE_COUNT) { AtomicLong(0L) }
     private val laneLock = Any()
 
     @Volatile
@@ -68,6 +79,10 @@ class DataLaneManager(
         val cleanBase = baseWsUrl.trimEnd('/')
         for (idx in 0 until LANE_COUNT) {
             laneSentBytes[idx].set(0L)
+            laneWinBytes[idx].set(0L)
+            laneBps[idx].set(0L)
+            laneWinStartMs[idx].set(System.currentTimeMillis())
+            laneLastSendAtMs[idx].set(0L)
             val url = "$cleanBase/ws-data?sessionId=$sessionId&deviceId=$deviceId&lane=$idx"
             val req = Request.Builder().url(url).build()
             val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
@@ -121,17 +136,36 @@ class DataLaneManager(
     fun getSnapshots(): List<LaneStatusSnapshot> {
         val bridge = hostBridge
         if (bridge != null) return bridge.getLaneSnapshots()
+        val now = System.currentTimeMillis()
         return (0 until LANE_COUNT).map { idx ->
             val ws = lanes[idx]
             val open = ws != null && laneOpen[idx].get()
             val q = if (open) ws!!.queueSize() else 0L
+            val lastTx = laneLastSendAtMs[idx].get()
+            val bps = if (open && lastTx > 0L && now - lastTx <= 1800L) laneBps[idx].get() else 0L
             LaneStatusSnapshot(
                 laneIndex = idx,
                 open = open,
                 queueBytes = q,
                 totalSentBytes = laneSentBytes[idx].get(),
-                congested = q >= HIGH_WATER_PER_LANE
+                congested = q >= HIGH_WATER_PER_LANE,
+                bytesPerSec = bps,
+                capacityBytes = HIGH_WATER_PER_LANE
             )
+        }
+    }
+
+    private fun recordLaneSent(idx: Int, bytes: Long) {
+        if (bytes <= 0L) return
+        laneSentBytes[idx].addAndGet(bytes)
+        val now = System.currentTimeMillis()
+        laneLastSendAtMs[idx].set(now)
+        val wb = laneWinBytes[idx].addAndGet(bytes)
+        val elapsed = (now - laneWinStartMs[idx].get()).coerceAtLeast(120L)
+        laneBps[idx].set((wb * 1000L) / elapsed)
+        if (elapsed >= 2000L) {
+            laneWinStartMs[idx].set(now)
+            laneWinBytes[idx].set(0L)
         }
     }
 
@@ -145,7 +179,7 @@ class DataLaneManager(
             val ws = lanes[idx]
             if (ws != null && laneOpen[idx].get() && ws.queueSize() < HIGH_WATER_PER_LANE) {
                 if (ws.send(payload.toByteString(0, payload.size))) {
-                    laneSentBytes[idx].addAndGet(payload.size.toLong())
+                    recordLaneSent(idx, payload.size.toLong())
                     return true
                 }
             }
@@ -166,7 +200,7 @@ class DataLaneManager(
         }
         if (bestWs != null && bestIdx >= 0 && lowestQ < HIGH_WATER_PER_LANE * 3) {
             if (bestWs.send(payload.toByteString(0, payload.size))) {
-                laneSentBytes[bestIdx].addAndGet(payload.size.toLong())
+                recordLaneSent(bestIdx, payload.size.toLong())
                 return true
             }
         }
@@ -184,26 +218,33 @@ data class WrittenFileInfo(
 
 /**
  * Receiver Producer-Consumer Pipeline:
- * - Producer (4 network lane threads -> Stage 1 lock): reorders chunks per file and coalesces
+ * - Producer (2 shared network lane threads -> Stage 1 lock): reorders chunks per file and coalesces
  *   into DirectByteBuffers (128MB cap, 96MB/48MB pause/resume + unconditional deadlock-breaker).
  * - Consumer (strictly 1 single dedicated storage I/O thread): sequentially writes coalesced
- *   DirectByteBuffers via StorageSafEngine.FileChannel, preserves lastModified on POSIX mode,
- *   and releases buffers back to DirectBufferPool.
+ *   DirectByteBuffers via StorageSafEngine.FileChannel, closes handle immediately, and dispatches
+ *   post-write SHA-256 verification onto an independent RX SHA thread (SyncBridge-ShaRx) while the
+ *   OS page cache is still hot. On hash mismatch, immediately deletes the corrupted file before
+ *   notifying the sender to retransmit.
  */
 class ReceiverWritePipeline(
     private val safEngine: StorageSafEngine,
     private val bufferPool: DirectBufferPool,
     private val onFlowControl: (usedBytes: Long, capacityBytes: Long, paused: Boolean) -> Unit,
     private val onFilesWrittenBatch: (List<WrittenFileInfo>) -> Unit,
+    private val onHashMismatch: (transferId: String, relativePath: String, expectedHash: String, actualHash: String) -> Unit,
     private val onProgressBytes: (bytesDelta: Long, writeSpeedBps: Long, totalWritten: Long, activePath: String) -> Unit,
     private val onError: (String, String) -> Unit
 ) {
     companion object {
-        const val WRITE_BUFFER_CAPACITY_BYTES = 128L * 1024L * 1024L
-        const val WRITE_PAUSE_THRESHOLD_BYTES = 96L * 1024L * 1024L
-        const val WRITE_RESUME_THRESHOLD_BYTES = 48L * 1024L * 1024L
-        const val WRITE_HARD_SAFETY_CAP_BYTES = 224L * 1024L * 1024L
-        const val STAGE2_MAX_QUEUED_BYTES = 32L * 1024L * 1024L
+        const val WRITE_BUFFER_CAPACITY_BYTES = 64L * 1024L * 1024L
+        const val WRITE_PAUSE_THRESHOLD_BYTES = 44L * 1024L * 1024L
+        const val WRITE_RESUME_THRESHOLD_BYTES = 20L * 1024L * 1024L
+        const val WRITE_HARD_SAFETY_CAP_BYTES = 80L * 1024L * 1024L
+        const val WRITE_PAUSE_MAX_FILES = 768
+        const val WRITE_RESUME_MAX_FILES = 256
+        const val STAGE2_MAX_QUEUED_BYTES = 24L * 1024L * 1024L
+        const val STAGE2_MAX_QUEUED_JOBS = 96
+        const val MAX_IN_FLIGHT_HOT_VERIFIES = 16
         const val SINGLE_SHOT_LIMIT = 16 * 1024 * 1024
         const val STREAM_BLOCK_BYTES = 16 * 1024 * 1024
     }
@@ -258,6 +299,7 @@ class ReceiverWritePipeline(
     private var activeStreamingKey: String? = null
     private val stage1BufferedBytes = AtomicLong(0L)
     private val stage2InFlightBytes = AtomicLong(0L)
+    private val stage2JobCount = AtomicInteger(0)
     private val writePaused = AtomicBoolean(false)
     private val writerWaitingForStreamChunk = AtomicBoolean(false)
 
@@ -265,10 +307,20 @@ class ReceiverWritePipeline(
     private val writerExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SyncBridge-SingleWriter").apply { isDaemon = true }
     }
+    private val shaRxExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SyncBridge-ShaRx").apply { isDaemon = true }
+    }
     private val running = AtomicBoolean(true)
+    private val shutDown = AtomicBoolean(false)
+    private val rxGeneration = AtomicLong(0L)
+    private val inFlightVerifications = AtomicInteger(0)
+    private val verifyWaitLock = Object()
+    private val verifiedWrittenHashes = ConcurrentHashMap<String, Pair<Long, String>>()
     private val totalWrittenBytes = AtomicLong(0L)
     private val windowStartMs = AtomicLong(System.currentTimeMillis())
     private val windowBytes = AtomicLong(0L)
+    private val lastProgressEmitMs = AtomicLong(0L)
+    private val pendingProgressDelta = AtomicLong(0L)
     private val pendingBatchLock = Any()
     private val pendingWrittenBatch = ArrayList<WrittenFileInfo>(32)
     private var lastWrittenBatchFlushMs = 0L
@@ -282,11 +334,61 @@ class ReceiverWritePipeline(
     }
 
     fun startTransfer(transferId: String) {
-        bufferPool.prewarm(1024 * 1024, 12)
+        bufferPool.prewarm(1024 * 1024, 8)
         reset(transferId)
     }
 
-    fun reset(newTransferId: String = "") {
+    fun getBufferedBytes(): Long = stage1BufferedBytes.get() + stage2InFlightBytes.get()
+
+    fun isWritePaused(): Boolean = writePaused.get()
+
+    fun consumeVerifiedHash(relativePath: String): Pair<Long, String>? =
+        verifiedWrittenHashes.remove(relativePath)
+
+    fun forgetVerifiedHashes(paths: Collection<String>) {
+        for (p in paths) {
+            verifiedWrittenHashes.remove(p)
+        }
+    }
+
+    private fun isHeapPressureHigh(thresholdRatio: Double = 0.80): Boolean {
+        val rt = Runtime.getRuntime()
+        val maxHeap = rt.maxMemory()
+        if (maxHeap <= 0L || maxHeap == Long.MAX_VALUE) return false
+        val usedHeap = rt.totalMemory() - rt.freeMemory()
+        return usedHeap.toDouble() / maxHeap.toDouble() >= thresholdRatio
+    }
+
+    private fun heapStatsLabel(): String {
+        val rt = Runtime.getRuntime()
+        val usedMb = (rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)
+        val maxMb = rt.maxMemory() / (1024L * 1024L)
+        return "${usedMb}MB/${maxMb}MB"
+    }
+
+    fun awaitHotVerifications(timeoutMs: Long = 120_000L): Boolean {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline && running.get() && !shutDown.get()) {
+            val pendingWrite = stage1BufferedBytes.get() > 0L || stage2InFlightBytes.get() > 0L || !stage2Queue.isEmpty()
+            val pendingSha = inFlightVerifications.get() > 0
+            if (!pendingWrite && !pendingSha) {
+                flushPendingWrittenBatch()
+                return true
+            }
+            synchronized(verifyWaitLock) {
+                try {
+                    verifyWaitLock.wait(25L)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+        }
+        flushPendingWrittenBatch()
+        return inFlightVerifications.get() == 0
+    }
+
+    fun reset(newTransferId: String = "", emitFlow: Boolean = true) {
+        rxGeneration.incrementAndGet()
         activeTransferId = newTransferId
         synchronized(stage1Lock) {
             for (entry in incomingFiles.values) {
@@ -310,15 +412,60 @@ class ReceiverWritePipeline(
         synchronized(pendingBatchLock) {
             pendingWrittenBatch.clear()
         }
+        verifiedWrittenHashes.clear()
         stage2InFlightBytes.set(0L)
+        stage2JobCount.set(0)
         totalWrittenBytes.set(0L)
         windowStartMs.set(System.currentTimeMillis())
         windowBytes.set(0L)
-        emitFlowControl(force = true)
+        lastProgressEmitMs.set(0L)
+        pendingProgressDelta.set(0L)
+        synchronized(verifyWaitLock) {
+            verifyWaitLock.notifyAll()
+        }
+        if (emitFlow) {
+            emitFlowControl(force = true)
+        }
     }
 
     fun ingestFrame(frameBytes: ByteArray) {
-        val frames: List<DecodedChunkFrame> = SyncBinaryCodec.decodeBinaryFrame(frameBytes, bufferPool)
+        if (shutDown.get() || !running.get()) return
+        if (isHeapPressureHigh(0.88)) {
+            writePaused.set(true)
+            emitFlowControl(force = true)
+            bufferPool.trimIdle(0L)
+            var waitWaits = 0
+            while (waitWaits < 12 && running.get() && !shutDown.get() && isHeapPressureHigh(0.88)) {
+                try {
+                    Thread.sleep(25L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+                waitWaits++
+            }
+        }
+        val frames: List<DecodedChunkFrame> = try {
+            SyncBinaryCodec.decodeBinaryFrame(frameBytes, bufferPool)
+        } catch (oom: OutOfMemoryError) {
+            writePaused.set(true)
+            emitFlowControl(force = true)
+            bufferPool.trimIdle(0L)
+            System.gc()
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                return
+            }
+            try {
+                SyncBinaryCodec.decodeBinaryFrame(frameBytes, bufferPool)
+            } catch (t2: Throwable) {
+                onError("frame-decode", "${t2.javaClass.simpleName} (heap=${heapStatsLabel()}): ${t2.message ?: "デコード失敗"}")
+                return
+            }
+        } catch (t: Throwable) {
+            onError("frame-decode", "${t.javaClass.simpleName}: ${t.message ?: "デコード失敗"}")
+            return
+        }
         if (frames.isEmpty()) return
 
         synchronized(stage1Lock) {
@@ -355,6 +502,33 @@ class ReceiverWritePipeline(
             pumpStage1ToStage2Locked()
         }
         emitFlowControl(force = false)
+        applyIngressBackpressureIfNeeded()
+    }
+
+    private fun applyIngressBackpressureIfNeeded() {
+        var sleptMs = 0L
+        while (running.get() && !shutDown.get() && sleptMs < 2000L) {
+            val used = stage1BufferedBytes.get() + stage2InFlightBytes.get()
+            val stagedFiles = stage2JobCount.get() + synchronized(stage1Lock) { incomingFiles.size }
+            val deadlockNeedsChunk = synchronized(stage1Lock) { hasDeadlockRiskLocked() }
+            val criticalHeap = isHeapPressureHigh(0.84)
+            val overHardCap = used >= WRITE_HARD_SAFETY_CAP_BYTES || stagedFiles >= WRITE_PAUSE_MAX_FILES * 2
+            if (!criticalHeap && (!overHardCap || (deadlockNeedsChunk && !isHeapPressureHigh(0.90)))) {
+                break
+            }
+            if (!writePaused.get()) {
+                emitFlowControl(force = true)
+            }
+            if (criticalHeap) {
+                bufferPool.trimIdle(4L * 1024L * 1024L)
+            }
+            try {
+                Thread.sleep(20L)
+            } catch (_: InterruptedException) {
+                break
+            }
+            sleptMs += 20L
+        }
     }
 
     private fun coalesceToDirectBuffer(slices: List<PooledDirectBuffer>, totalBytes: Int): PooledDirectBuffer {
@@ -376,7 +550,9 @@ class ReceiverWritePipeline(
     }
 
     private fun pumpStage1ToStage2Locked() {
-        while (stage2InFlightBytes.get() < STAGE2_MAX_QUEUED_BYTES) {
+        while (stage2InFlightBytes.get() < STAGE2_MAX_QUEUED_BYTES &&
+            stage2JobCount.get() < STAGE2_MAX_QUEUED_JOBS
+        ) {
             var dispatchedAny = false
 
             val streamKey = activeStreamingKey
@@ -414,6 +590,7 @@ class ReceiverWritePipeline(
                     entry.bufferedBytes -= blockBytes
                     stage1BufferedBytes.addAndGet(-blockBytes.toLong())
                     stage2InFlightBytes.addAndGet(blockBytes.toLong())
+                    stage2JobCount.incrementAndGet()
                     stage2Queue.offer(
                         WriteJob.StreamBlock(
                             fileKey = entry.fileKey,
@@ -437,7 +614,10 @@ class ReceiverWritePipeline(
 
             if (activeStreamingKey == null) {
                 val completeIter = incomingFiles.entries.iterator()
-                while (completeIter.hasNext() && stage2InFlightBytes.get() < STAGE2_MAX_QUEUED_BYTES) {
+                while (completeIter.hasNext() &&
+                    stage2InFlightBytes.get() < STAGE2_MAX_QUEUED_BYTES &&
+                    stage2JobCount.get() < STAGE2_MAX_QUEUED_JOBS
+                ) {
                     val (_, entry) = completeIter.next()
                     if (!entry.streamOpened && entry.chunks.size == entry.totalChunks && entry.totalSize <= SINGLE_SHOT_LIMIT) {
                         val slices = ArrayList<PooledDirectBuffer>(entry.totalChunks)
@@ -462,6 +642,7 @@ class ReceiverWritePipeline(
                             stage1BufferedBytes.addAndGet(-entry.bufferedBytes)
                             completeIter.remove()
                             stage2InFlightBytes.addAndGet(totalBytes.toLong())
+                            stage2JobCount.incrementAndGet()
                             stage2Queue.offer(
                                 WriteJob.CompleteFile(
                                     transferId = entry.transferId,
@@ -501,12 +682,20 @@ class ReceiverWritePipeline(
     private fun emitFlowControl(force: Boolean) {
         val used = stage1BufferedBytes.get() + stage2InFlightBytes.get()
         val prev = writePaused.get()
-        val deadlockNeedsChunk = synchronized(stage1Lock) { hasDeadlockRiskLocked() }
+        var stagedFiles = stage2JobCount.get()
+        val deadlockNeedsChunk = synchronized(stage1Lock) {
+            stagedFiles += incomingFiles.size
+            hasDeadlockRiskLocked()
+        }
+        val heapHigh = isHeapPressureHigh(0.78)
 
         val nextPaused = when {
-            deadlockNeedsChunk && used < WRITE_HARD_SAFETY_CAP_BYTES * 2 -> false
-            !prev && used >= WRITE_PAUSE_THRESHOLD_BYTES -> true
-            prev && used <= WRITE_RESUME_THRESHOLD_BYTES -> false
+            deadlockNeedsChunk &&
+                !heapHigh &&
+                used < WRITE_HARD_SAFETY_CAP_BYTES + 32L * 1024L * 1024L &&
+                stagedFiles < WRITE_PAUSE_MAX_FILES * 2 -> false
+            !prev && (heapHigh || used >= WRITE_PAUSE_THRESHOLD_BYTES || stagedFiles >= WRITE_PAUSE_MAX_FILES) -> true
+            prev && !isHeapPressureHigh(0.70) && used <= WRITE_RESUME_THRESHOLD_BYTES && stagedFiles <= WRITE_RESUME_MAX_FILES -> false
             else -> prev
         }
         writePaused.set(nextPaused)
@@ -547,118 +736,219 @@ class ReceiverWritePipeline(
         onFilesWrittenBatch(batchToFlush)
     }
 
+    private fun enqueueHotVerify(
+        transferId: String,
+        relativePath: String,
+        expectedSize: Long,
+        expectedHash: String?,
+        effectiveMtime: Long
+    ) {
+        val gen = rxGeneration.get()
+        while (inFlightVerifications.get() >= MAX_IN_FLIGHT_HOT_VERIFIES &&
+            running.get() && !shutDown.get() && gen == rxGeneration.get()
+        ) {
+            synchronized(verifyWaitLock) {
+                try {
+                    verifyWaitLock.wait(10L)
+                } catch (_: InterruptedException) {
+                    return
+                }
+            }
+        }
+        if (shutDown.get() || !running.get() || gen != rxGeneration.get()) return
+        inFlightVerifications.incrementAndGet()
+        try {
+            shaRxExecutor.execute {
+                try {
+                    if (shutDown.get() || !running.get() || gen != rxGeneration.get()) return@execute
+                    val (actualSize, actualHash) = safEngine.computeSha256Direct(
+                        relativePath,
+                        bufferPool,
+                        expectedSize
+                    ) {
+                        shutDown.get() || !running.get() || gen != rxGeneration.get()
+                    }
+                    if (shutDown.get() || !running.get() || gen != rxGeneration.get()) return@execute
+
+                    val sizeOk = actualSize == expectedSize
+                    val hashOk = expectedHash.isNullOrEmpty() || actualHash == expectedHash
+                    if (sizeOk && hashOk) {
+                        if (verifiedWrittenHashes.size < 1024) {
+                            verifiedWrittenHashes[relativePath] = actualSize to actualHash
+                        }
+                        val actualMtime = safEngine.getFileLastModified(relativePath, effectiveMtime)
+                        queueWrittenInfo(
+                            WrittenFileInfo(
+                                transferId = transferId,
+                                relativePath = relativePath,
+                                destSize = actualSize,
+                                destLastModified = actualMtime,
+                                sourceHash = actualHash
+                            ),
+                            flushNow = stage2Queue.isEmpty()
+                        )
+                    } else {
+                        verifiedWrittenHashes.remove(relativePath)
+                        safEngine.deleteRelativeFile(relativePath)
+                        onHashMismatch(transferId, relativePath, expectedHash ?: "", actualHash)
+                    }
+                } catch (t: Throwable) {
+                    if (!shutDown.get() && running.get() && gen == rxGeneration.get()) {
+                        onError(relativePath, "書込後SHA検証例外 (${t.javaClass.simpleName}): ${t.message ?: "unknown"}")
+                        verifiedWrittenHashes.remove(relativePath)
+                        try { safEngine.deleteRelativeFile(relativePath) } catch (_: Throwable) {}
+                        onHashMismatch(transferId, relativePath, expectedHash ?: "", "")
+                    }
+                } finally {
+                    if (inFlightVerifications.decrementAndGet() < MAX_IN_FLIGHT_HOT_VERIFIES) {
+                        synchronized(verifyWaitLock) {
+                            verifyWaitLock.notifyAll()
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            onError(relativePath, "SHA検証キュー投入エラー (${t.javaClass.simpleName}): ${t.message ?: "unknown"}")
+            if (inFlightVerifications.decrementAndGet() < MAX_IN_FLIGHT_HOT_VERIFIES) {
+                synchronized(verifyWaitLock) {
+                    verifyWaitLock.notifyAll()
+                }
+            }
+        }
+    }
+
     private fun runWriterLoop() {
         var openStreamHandle: AutoCloseable? = null
         var openStreamChannel: FileChannel? = null
         var openStreamKey: String? = null
 
         try {
-            while (running.get()) {
-                val job = stage2Queue.poll(60, TimeUnit.MILLISECONDS)
-                if (job == null) {
-                    flushPendingWrittenBatch()
-                    continue
-                }
-                when (job) {
-                    is WriteJob.CompleteFile -> {
-                        try {
-                            val (handle, channel) = safEngine.openWriteChannel(job.relativePath)
-                            handle.use {
-                                while (job.buffer.buffer.hasRemaining()) {
-                                    channel.write(job.buffer.buffer)
+            while (running.get() && !shutDown.get()) {
+                try {
+                    val job = stage2Queue.poll(60, TimeUnit.MILLISECONDS)
+                    if (job == null) {
+                        flushPendingWrittenBatch()
+                        continue
+                    }
+                    when (job) {
+                        is WriteJob.CompleteFile -> {
+                            try {
+                                val (handle, channel) = safEngine.openWriteChannel(job.relativePath)
+                                handle.use {
+                                    while (job.buffer.buffer.hasRemaining()) {
+                                        channel.write(job.buffer.buffer)
+                                    }
                                 }
-                            }
-                            val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
-                            recordWrittenBytes(job.totalBytes, job.relativePath)
-                            queueWrittenInfo(
-                                WrittenFileInfo(
+                                val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                recordWrittenBytes(job.totalBytes, job.relativePath, forceEmit = stage2Queue.isEmpty())
+                                enqueueHotVerify(
                                     transferId = job.transferId,
                                     relativePath = job.relativePath,
-                                    destSize = job.totalBytes,
-                                    destLastModified = effectiveMtime,
-                                    sourceHash = job.sourceHash
-                                ),
-                                flushNow = stage2Queue.isEmpty()
-                            )
-                        } catch (t: Throwable) {
-                            onError(job.relativePath, t.message ?: "書き込み失敗")
-                        } finally {
-                            job.buffer.release()
-                            stage2InFlightBytes.addAndGet(-job.totalBytes)
-                        }
-                    }
-
-                    is WriteJob.StreamStart -> {
-                        openStreamHandle?.close()
-                        openStreamHandle = null
-                        openStreamChannel = null
-                        openStreamKey = null
-                        try {
-                            val (h, ch) = safEngine.openWriteChannel(job.relativePath)
-                            openStreamHandle = h
-                            openStreamChannel = ch
-                            openStreamKey = job.fileKey
-                        } catch (t: Throwable) {
-                            onError(job.relativePath, t.message ?: "ストリーム作成失敗")
-                        }
-                    }
-
-                    is WriteJob.StreamBlock -> {
-                        try {
-                            val ch = if (openStreamKey == job.fileKey) openStreamChannel else null
-                            if (ch != null) {
-                                while (job.buffer.buffer.hasRemaining()) {
-                                    ch.write(job.buffer.buffer)
-                                }
-                            }
-                            recordWrittenBytes(job.blockBytes, job.relativePath)
-                            if (job.isLast) {
-                                openStreamHandle?.close()
-                                openStreamHandle = null
-                                openStreamChannel = null
-                                openStreamKey = null
-                                writerWaitingForStreamChunk.set(false)
-                                val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
-                                queueWrittenInfo(
-                                    WrittenFileInfo(
-                                        transferId = job.transferId,
-                                        relativePath = job.relativePath,
-                                        destSize = job.totalFileSize,
-                                        destLastModified = effectiveMtime,
-                                        sourceHash = job.sourceHash
-                                    ),
-                                    flushNow = true
+                                    expectedSize = job.totalBytes,
+                                    expectedHash = job.sourceHash,
+                                    effectiveMtime = effectiveMtime
                                 )
-                            } else {
-                                writerWaitingForStreamChunk.set(stage2Queue.isEmpty())
+                            } catch (t: Throwable) {
+                                onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "書き込み失敗"}")
+                            } finally {
+                                job.buffer.release()
+                                stage2InFlightBytes.addAndGet(-job.totalBytes)
+                                stage2JobCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
                             }
-                        } catch (t: Throwable) {
-                            openStreamHandle?.close()
+                        }
+
+                        is WriteJob.StreamStart -> {
+                            try {
+                                openStreamHandle?.close()
+                            } catch (_: Throwable) {
+                            }
                             openStreamHandle = null
                             openStreamChannel = null
                             openStreamKey = null
-                            onError(job.relativePath, t.message ?: "ブロック書き込み失敗")
-                        } finally {
-                            job.buffer.release()
-                            stage2InFlightBytes.addAndGet(-job.blockBytes)
+                            try {
+                                val (h, ch) = safEngine.openWriteChannel(job.relativePath)
+                                openStreamHandle = h
+                                openStreamChannel = ch
+                                openStreamKey = job.fileKey
+                            } catch (t: Throwable) {
+                                onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ストリーム作成失敗"}")
+                            }
+                        }
+
+                        is WriteJob.StreamBlock -> {
+                            try {
+                                val ch = if (openStreamKey == job.fileKey) openStreamChannel else null
+                                if (ch != null) {
+                                    while (job.buffer.buffer.hasRemaining()) {
+                                        ch.write(job.buffer.buffer)
+                                    }
+                                }
+                                recordWrittenBytes(job.blockBytes, job.relativePath, forceEmit = job.isLast || stage2Queue.isEmpty())
+                                if (job.isLast) {
+                                    try {
+                                        openStreamHandle?.close()
+                                    } catch (_: Throwable) {
+                                    }
+                                    openStreamHandle = null
+                                    openStreamChannel = null
+                                    openStreamKey = null
+                                    writerWaitingForStreamChunk.set(false)
+                                    val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                    enqueueHotVerify(
+                                        transferId = job.transferId,
+                                        relativePath = job.relativePath,
+                                        expectedSize = job.totalFileSize,
+                                        expectedHash = job.sourceHash,
+                                        effectiveMtime = effectiveMtime
+                                    )
+                                } else {
+                                    writerWaitingForStreamChunk.set(stage2Queue.isEmpty())
+                                }
+                            } catch (t: Throwable) {
+                                try {
+                                    openStreamHandle?.close()
+                                } catch (_: Throwable) {
+                                }
+                                openStreamHandle = null
+                                openStreamChannel = null
+                                openStreamKey = null
+                                onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ブロック書き込み失敗"}")
+                            } finally {
+                                job.buffer.release()
+                                stage2InFlightBytes.addAndGet(-job.blockBytes)
+                                stage2JobCount.updateAndGet { c -> (c - 1).coerceAtLeast(0) }
+                            }
                         }
                     }
-                }
 
-                synchronized(stage1Lock) {
-                    pumpStage1ToStage2Locked()
+                    synchronized(stage1Lock) {
+                        pumpStage1ToStage2Locked()
+                    }
+                    emitFlowControl(force = stage2Queue.isEmpty())
+                } catch (_: InterruptedException) {
+                    break
+                } catch (t: Throwable) {
+                    if (running.get() && !shutDown.get()) {
+                        onError("", "書込ループ例外 (${t.javaClass.simpleName}): ${t.message ?: "unknown"}")
+                    }
                 }
-                emitFlowControl(force = stage2Queue.isEmpty())
             }
         } finally {
-            flushPendingWrittenBatch()
-            openStreamHandle?.close()
+            try {
+                flushPendingWrittenBatch()
+            } catch (_: Throwable) {
+            }
+            try {
+                openStreamHandle?.close()
+            } catch (_: Throwable) {
+            }
         }
     }
 
-    private fun recordWrittenBytes(delta: Long, activePath: String) {
+    private fun recordWrittenBytes(delta: Long, activePath: String, forceEmit: Boolean = false) {
         val total = totalWrittenBytes.addAndGet(delta)
         val wBytes = windowBytes.addAndGet(delta)
+        val pendingDelta = pendingProgressDelta.addAndGet(delta)
         val now = System.currentTimeMillis()
         val elapsed = (now - windowStartMs.get()).coerceAtLeast(100L)
         val bps = (wBytes * 1000L) / elapsed
@@ -666,24 +956,35 @@ class ReceiverWritePipeline(
             windowStartMs.set(now)
             windowBytes.set(0L)
         }
-        onProgressBytes(delta, bps, total, activePath)
+        val prevEmit = lastProgressEmitMs.get()
+        if (forceEmit || now - prevEmit >= 100L) {
+            if (lastProgressEmitMs.compareAndSet(prevEmit, now) || forceEmit) {
+                val emitDelta = pendingProgressDelta.getAndSet(0L)
+                onProgressBytes(if (emitDelta > 0L) emitDelta else pendingDelta, bps, total, activePath)
+            }
+        }
     }
 
+    fun getTotalWrittenBytes(): Long = totalWrittenBytes.get()
+
     fun shutdown() {
+        shutDown.set(true)
         running.set(false)
-        reset("")
+        reset("", emitFlow = false)
         writerExecutor.shutdownNow()
+        shaRxExecutor.shutdownNow()
     }
 }
 
 /**
  * Multi-Worker Sender Producer-Consumer Pipeline:
- * - Producers (3 concurrent storage reader + SHA-256 workers): read files directly into
- *   PooledDirectBuffers (ByteBuffer.allocateDirect) using UFS / POSIX queue concurrency,
- *   batching small files (<= 128 KB) into SBAT frames and streaming large files in 1 MB chunks,
- *   and reporting true storage read throughput separately from network throughput.
- * - Consumers (4 network lane worker threads): pull frames from bounded readQueue and send across
- *   the 4 WebSocket data lanes with congestion backpressure & remote writePaused support.
+ * - Producers (storage reader workers + independent TX SHA-256 thread SyncBridge-ShaTx):
+ *   read files directly into PooledDirectBuffers (ByteBuffer.allocateDirect) and offload SHA-256
+ *   computation asynchronously onto SyncBridge-ShaTx so CPU hashing overlaps storage I/O waits.
+ *   Small files (<= 128 KB) are batched into SBAT frames and large files stream in 1 MB chunks.
+ * - Consumers (2 shared network lane worker threads): pull frames dynamically from a single shared
+ *   readQueue across both small-file batches and large chunks so both transfer buffers stay busy
+ *   regardless of file size mix. Also supports immediate hash-mismatch retransmission.
  */
 class SenderReadPipeline(
     private val safEngine: StorageSafEngine,
@@ -700,7 +1001,8 @@ class SenderReadPipeline(
         const val SMALL_FILE_BATCH_THRESHOLD = 128 * 1024
         const val MAX_BATCH_ITEMS = 16
         const val MAX_BATCH_BYTES = 512 * 1024
-        const val MAX_QUEUED_READ_BYTES = 64L * 1024L * 1024L
+        const val MAX_QUEUED_READ_BYTES = 32L * 1024L * 1024L
+        const val MAX_HASH_MISMATCH_RETRIES = 5
     }
 
     private class OutboundJob(
@@ -712,17 +1014,35 @@ class SenderReadPipeline(
         }
     }
 
+    private class PendingSmallItem(
+        val meta: FileEntryMeta,
+        val pooled: PooledDirectBuffer,
+        val shaFuture: CompletableFuture<String>
+    )
+
     private val readerExecutor = Executors.newFixedThreadPool(READER_WORKERS) { r ->
         Thread(r, "SyncBridge-Reader").apply { isDaemon = true }
+    }
+    private val shaTxExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SyncBridge-ShaTx").apply { isDaemon = true }
     }
     private val senderExecutor = Executors.newFixedThreadPool(DataLaneManager.LANE_COUNT) { r ->
         Thread(r, "SyncBridge-NetLane").apply { isDaemon = true }
     }
 
     private val queue = LinkedBlockingQueue<OutboundJob>()
+    private val pendingFileQueue = ConcurrentLinkedQueue<FileEntryMeta>()
+    private val activeMetaByPath = ConcurrentHashMap<String, FileEntryMeta>()
+    private val unresolvedPaths = ConcurrentHashMap.newKeySet<String>()
+    private val perFileRetryCounts = ConcurrentHashMap<String, Int>()
+    private val hashMismatchRetryCount = AtomicInteger(0)
+    private val activeReadingFiles = AtomicInteger(0)
+
     private val queuedReadBytes = AtomicLong(0L)
+    private val totalReadBytes = AtomicLong(0L)
     private val remotePaused = AtomicBoolean(false)
     private val cancelled = AtomicBoolean(false)
+    private val shutDown = AtomicBoolean(false)
     private val readerFinished = AtomicBoolean(false)
     private val readWindowStartMs = AtomicLong(System.currentTimeMillis())
     private val readWindowBytes = AtomicLong(0L)
@@ -734,48 +1054,102 @@ class SenderReadPipeline(
 
     fun getQueuedReadBytes(): Long = queuedReadBytes.get()
 
+    fun getTotalReadBytes(): Long = totalReadBytes.get()
+
+    fun getHashMismatchRetryCount(): Int = hashMismatchRetryCount.get()
+
+    fun markFileAcked(relativePath: String) {
+        unresolvedPaths.remove(relativePath)
+    }
+
+    fun markFileFailed(relativePath: String) {
+        unresolvedPaths.remove(relativePath)
+    }
+
+    fun retryHashMismatch(relativePath: String): Boolean {
+        if (cancelled.get() || shutDown.get()) return false
+        val meta = activeMetaByPath[relativePath] ?: return false
+        val attempt = perFileRetryCounts.compute(relativePath) { _, prev -> (prev ?: 0) + 1 } ?: 1
+        if (attempt > MAX_HASH_MISMATCH_RETRIES) {
+            unresolvedPaths.remove(relativePath)
+            return false
+        }
+        hashMismatchRetryCount.incrementAndGet()
+        unresolvedPaths.add(relativePath)
+        pendingFileQueue.offer(meta)
+        return true
+    }
+
     fun startSending(transferId: String, files: List<FileEntryMeta>) {
+        if (shutDown.get()) return
         cancel()
-        bufferPool.prewarm(1024 * 1024, 12)
+        bufferPool.prewarm(1024 * 1024, 8)
         cancelled.set(false)
         readerFinished.set(false)
         remotePaused.set(false)
+        totalReadBytes.set(0L)
         readWindowStartMs.set(System.currentTimeMillis())
         readWindowBytes.set(0L)
         currentReadBps.set(0L)
+        hashMismatchRetryCount.set(0)
+        perFileRetryCounts.clear()
+        activeMetaByPath.clear()
+        unresolvedPaths.clear()
+        pendingFileQueue.clear()
 
-        val nextIndex = AtomicInteger(0)
+        for (f in files) {
+            activeMetaByPath[f.relativePath] = f
+            unresolvedPaths.add(f.relativePath)
+            pendingFileQueue.offer(f)
+        }
+
         val workerCount = files.size.coerceIn(1, READER_WORKERS)
         val readerRemaining = AtomicInteger(workerCount)
 
         for (w in 0 until workerCount) {
-            readerExecutor.execute {
-                try {
-                    runReaderWorkerLoop(transferId, files, nextIndex)
-                } finally {
-                    if (readerRemaining.decrementAndGet() == 0) {
-                        readerFinished.set(true)
+            try {
+                readerExecutor.execute {
+                    try {
+                        runReaderWorkerLoop(transferId)
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (readerRemaining.decrementAndGet() == 0) {
+                            readerFinished.set(true)
+                        }
                     }
+                }
+            } catch (_: Throwable) {
+                if (readerRemaining.decrementAndGet() == 0) {
+                    readerFinished.set(true)
                 }
             }
         }
 
         val latchCounter = AtomicInteger(DataLaneManager.LANE_COUNT)
         for (laneIdx in 0 until DataLaneManager.LANE_COUNT) {
-            senderExecutor.execute {
-                try {
-                    runSenderLaneLoop(laneIdx)
-                } finally {
-                    if (latchCounter.decrementAndGet() == 0 && !cancelled.get()) {
-                        onAllEnqueued()
+            try {
+                senderExecutor.execute {
+                    try {
+                        runSenderLaneLoop(laneIdx)
+                    } catch (_: Throwable) {
+                    } finally {
+                        if (latchCounter.decrementAndGet() == 0 && !cancelled.get() && !shutDown.get()) {
+                            try {
+                                onAllEnqueued()
+                            } catch (_: Throwable) {
+                            }
+                        }
                     }
                 }
+            } catch (_: Throwable) {
+                latchCounter.decrementAndGet()
             }
         }
     }
 
     private fun recordStorageReadBytes(bytes: Long) {
         if (bytes <= 0L) return
+        totalReadBytes.addAndGet(bytes)
         val wb = readWindowBytes.addAndGet(bytes)
         val now = System.currentTimeMillis()
         val elapsed = (now - readWindowStartMs.get()).coerceAtLeast(100L)
@@ -787,122 +1161,207 @@ class SenderReadPipeline(
         }
     }
 
-    private fun runReaderWorkerLoop(
-        transferId: String,
-        files: List<FileEntryMeta>,
-        nextIndex: AtomicInteger
-    ) {
-        val batchAccum = ArrayList<Pair<ChunkHeader, PooledDirectBuffer>>(MAX_BATCH_ITEMS)
+    private fun submitSmallFileHashAsync(
+        relPath: String,
+        pooled: PooledDirectBuffer
+    ): CompletableFuture<String> {
+        val future = CompletableFuture<String>()
+        if (!pooled.retain()) {
+            future.complete("")
+            return future
+        }
+        val slice: ByteBuffer = pooled.buffer.asReadOnlyBuffer()
+        try {
+            shaTxExecutor.execute {
+                try {
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    digest.update(slice)
+                    val hex = StorageSafEngine.bytesToHex(digest.digest())
+                    onHashComputed(relPath, hex)
+                    future.complete(hex)
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                } finally {
+                    pooled.release()
+                }
+            }
+        } catch (t: Throwable) {
+            pooled.release()
+            future.completeExceptionally(t)
+        }
+        return future
+    }
+
+    private fun submitStreamChunkHashAsync(
+        relPath: String,
+        digest: MessageDigest,
+        pooled: PooledDirectBuffer,
+        isLast: Boolean
+    ): CompletableFuture<String?> {
+        val future = CompletableFuture<String?>()
+        if (!pooled.retain()) {
+            future.complete(null)
+            return future
+        }
+        val slice: ByteBuffer = pooled.buffer.asReadOnlyBuffer()
+        try {
+            shaTxExecutor.execute {
+                try {
+                    digest.update(slice)
+                    if (isLast) {
+                        val hex = StorageSafEngine.bytesToHex(digest.digest())
+                        onHashComputed(relPath, hex)
+                        future.complete(hex)
+                    } else {
+                        future.complete(null)
+                    }
+                } catch (t: Throwable) {
+                    future.completeExceptionally(t)
+                } finally {
+                    pooled.release()
+                }
+            }
+        } catch (t: Throwable) {
+            pooled.release()
+            future.completeExceptionally(t)
+        }
+        return future
+    }
+
+    private fun runReaderWorkerLoop(transferId: String) {
+        val batchAccum = ArrayList<PendingSmallItem>(MAX_BATCH_ITEMS)
         var batchBytes = 0
 
         fun flushBatch() {
             if (batchAccum.isEmpty()) return
-            enqueueBounded(OutboundJob(batchAccum.toList(), batchBytes))
+            val ready = ArrayList<Pair<ChunkHeader, PooledDirectBuffer>>(batchAccum.size)
+            for (item in batchAccum) {
+                val sha = try {
+                    if (!cancelled.get()) item.shaFuture.get() else ""
+                } catch (_: Throwable) {
+                    ""
+                }
+                val hdr = ChunkHeader(
+                    transferId = transferId,
+                    relativePath = item.meta.relativePath,
+                    chunkIndex = 0,
+                    totalChunks = 1,
+                    totalSize = item.meta.size,
+                    lastModified = item.meta.lastModified,
+                    sourceHash = sha,
+                    isLastChunk = true
+                )
+                ready.add(hdr to item.pooled)
+            }
+            enqueueBounded(OutboundJob(ready, batchBytes))
             batchAccum.clear()
             batchBytes = 0
         }
 
         try {
-            while (!cancelled.get()) {
-                val idx = nextIndex.getAndIncrement()
-                if (idx >= files.size) break
-                val meta = files[idx]
-                val totalSize = meta.size
+            while (!cancelled.get() && !shutDown.get()) {
+                val meta = pendingFileQueue.poll()
+                if (meta == null) {
+                    flushBatch()
+                    if (unresolvedPaths.isEmpty() && activeReadingFiles.get() == 0 && pendingFileQueue.isEmpty()) {
+                        break
+                    }
+                    Thread.sleep(15)
+                    continue
+                }
 
-                if (totalSize <= SMALL_FILE_BATCH_THRESHOLD) {
-                    val bufCap = totalSize.toInt().coerceAtLeast(1)
-                    val pooled = bufferPool.acquire(bufCap)
-                    val direct = pooled.buffer
-                    direct.clear()
-                    var readTotal = 0
-                    if (totalSize > 0L) {
-                        val (handle, channel) = safEngine.openReadChannel(meta.relativePath)
-                        handle.use {
-                            direct.limit(totalSize.toInt())
+                activeReadingFiles.incrementAndGet()
+                try {
+                    val totalSize = meta.size
+                    if (totalSize <= SMALL_FILE_BATCH_THRESHOLD) {
+                        val bufCap = totalSize.toInt().coerceAtLeast(1)
+                        val pooled = bufferPool.acquire(bufCap)
+                        val direct = pooled.buffer
+                        direct.clear()
+                        var readTotal = 0
+                        if (totalSize > 0L) {
+                            val (handle, channel) = safEngine.openReadChannel(meta.relativePath)
+                            handle.use {
+                                direct.limit(totalSize.toInt())
+                                while (direct.hasRemaining()) {
+                                    val n = channel.read(direct)
+                                    if (n <= 0) break
+                                    readTotal += n
+                                }
+                            }
+                        } else {
+                            direct.limit(0)
+                        }
+                        direct.flip()
+                        recordStorageReadBytes(readTotal.toLong())
+
+                        val shaFuture = submitSmallFileHashAsync(meta.relativePath, pooled)
+                        batchAccum.add(PendingSmallItem(meta, pooled, shaFuture))
+                        batchBytes += readTotal
+
+                        if (batchAccum.size >= MAX_BATCH_ITEMS || batchBytes >= MAX_BATCH_BYTES || pendingFileQueue.isEmpty()) {
+                            flushBatch()
+                        }
+                        continue
+                    }
+
+                    flushBatch()
+
+                    val totalChunks = ((totalSize + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).toInt().coerceAtLeast(1)
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    val (handle, channel) = safEngine.openReadChannel(meta.relativePath)
+                    handle.use {
+                        for (chunkIndex in 0 until totalChunks) {
+                            if (cancelled.get()) break
+                            val pooled = bufferPool.acquire(CHUNK_SIZE_BYTES)
+                            val direct = pooled.buffer
+                            direct.clear()
+                            direct.limit(CHUNK_SIZE_BYTES)
+                            var readTotal = 0
                             while (direct.hasRemaining()) {
                                 val n = channel.read(direct)
                                 if (n <= 0) break
                                 readTotal += n
                             }
+                            direct.flip()
+                            recordStorageReadBytes(readTotal.toLong())
+
+                            val isLast = chunkIndex == totalChunks - 1
+                            val shaFuture = submitStreamChunkHashAsync(meta.relativePath, digest, pooled, isLast)
+                            val computedHash = if (isLast) {
+                                try { shaFuture.get() } catch (_: Throwable) { null }
+                            } else null
+
+                            val hdr = ChunkHeader(
+                                transferId = transferId,
+                                relativePath = meta.relativePath,
+                                chunkIndex = chunkIndex,
+                                totalChunks = totalChunks,
+                                totalSize = totalSize,
+                                lastModified = meta.lastModified,
+                                sourceHash = computedHash,
+                                isLastChunk = isLast
+                            )
+                            enqueueBounded(OutboundJob(listOf(hdr to pooled), readTotal))
                         }
-                    } else {
-                        direct.limit(0)
                     }
-                    direct.flip()
-                    recordStorageReadBytes(readTotal.toLong())
-
-                    val digest = MessageDigest.getInstance("SHA-256")
-                    digest.update(direct.slice())
-                    val sha = digest.digest().joinToString("") { b -> "%02x".format(b) }
-                    onHashComputed(meta.relativePath, sha)
-
-                    val hdr = ChunkHeader(
-                        transferId = transferId,
-                        relativePath = meta.relativePath,
-                        chunkIndex = 0,
-                        totalChunks = 1,
-                        totalSize = totalSize,
-                        lastModified = meta.lastModified,
-                        sourceHash = sha,
-                        isLastChunk = true
-                    )
-                    batchAccum.add(hdr to pooled)
-                    batchBytes += readTotal
-
-                    if (batchAccum.size >= MAX_BATCH_ITEMS || batchBytes >= MAX_BATCH_BYTES) {
-                        flushBatch()
-                    }
-                    continue
-                }
-
-                flushBatch()
-
-                val totalChunks = ((totalSize + CHUNK_SIZE_BYTES - 1) / CHUNK_SIZE_BYTES).toInt().coerceAtLeast(1)
-                val digest = MessageDigest.getInstance("SHA-256")
-                val (handle, channel) = safEngine.openReadChannel(meta.relativePath)
-                handle.use {
-                    for (chunkIndex in 0 until totalChunks) {
-                        if (cancelled.get()) break
-                        val pooled = bufferPool.acquire(CHUNK_SIZE_BYTES)
-                        val direct = pooled.buffer
-                        direct.clear()
-                        direct.limit(CHUNK_SIZE_BYTES)
-                        var readTotal = 0
-                        while (direct.hasRemaining()) {
-                            val n = channel.read(direct)
-                            if (n <= 0) break
-                            readTotal += n
-                        }
-                        direct.flip()
-                        recordStorageReadBytes(readTotal.toLong())
-                        digest.update(direct.slice())
-
-                        val isLast = chunkIndex == totalChunks - 1
-                        val computedHash = if (isLast) {
-                            digest.digest().joinToString("") { b -> "%02x".format(b) }.also {
-                                onHashComputed(meta.relativePath, it)
-                            }
-                        } else null
-
-                        val hdr = ChunkHeader(
-                            transferId = transferId,
-                            relativePath = meta.relativePath,
-                            chunkIndex = chunkIndex,
-                            totalChunks = totalChunks,
-                            totalSize = totalSize,
-                            lastModified = meta.lastModified,
-                            sourceHash = computedHash,
-                            isLastChunk = isLast
-                        )
-                        enqueueBounded(OutboundJob(listOf(hdr to pooled), readTotal))
-                    }
+                } catch (t: Throwable) {
+                    unresolvedPaths.remove(meta.relativePath)
+                    onError(meta.relativePath, t.message ?: "送信元読み取りエラー")
+                } finally {
+                    activeReadingFiles.decrementAndGet()
                 }
             }
             flushBatch()
-        } catch (t: Throwable) {
-            for ((_, b) in batchAccum) b.release()
+        } catch (_: InterruptedException) {
+            for (item in batchAccum) item.pooled.release()
             batchAccum.clear()
-            onError("", t.message ?: "送信元読み取りエラー")
+        } catch (t: Throwable) {
+            for (item in batchAccum) item.pooled.release()
+            batchAccum.clear()
+            if (!cancelled.get() && !shutDown.get()) {
+                onError("", t.message ?: "送信元読み取りエラー")
+            }
         }
     }
 
@@ -922,55 +1381,71 @@ class SenderReadPipeline(
         var winStart = System.currentTimeMillis()
         var winBytes = 0L
 
-        while (!cancelled.get()) {
-            if (remotePaused.get()) {
-                Thread.sleep(20)
-                continue
-            }
-            val job = queue.poll(30, TimeUnit.MILLISECONDS)
-            if (job == null) {
-                if (readerFinished.get() && queue.isEmpty()) {
-                    break
+        try {
+            while (!cancelled.get() && !shutDown.get()) {
+                if (remotePaused.get()) {
+                    Thread.sleep(20)
+                    continue
                 }
-                continue
-            }
-            try {
-                val frame = SyncBinaryCodec.encodeBatch(job.items.map { it.first to it.second.buffer })
-                while (!cancelled.get()) {
-                    if (remotePaused.get()) {
-                        Thread.sleep(20)
-                        continue
-                    }
-                    if (laneManager.sendOnBestLane(frame, laneIdx)) {
-                        winBytes += job.byteLen
-                        val now = System.currentTimeMillis()
-                        val elapsed = (now - winStart).coerceAtLeast(100L)
-                        val bps = (winBytes * 1000L) / elapsed
-                        if (elapsed >= 2000L) {
-                            winStart = now
-                            winBytes = 0L
-                        }
-                        val lastName = job.items.lastOrNull()?.first?.relativePath ?: ""
-                        onProgress(
-                            job.byteLen.toLong(),
-                            bps,
-                            currentReadBps.get(),
-                            queuedReadBytes.get(),
-                            lastName
-                        )
+                val job = queue.poll(30, TimeUnit.MILLISECONDS)
+                if (job == null) {
+                    if (readerFinished.get() && queue.isEmpty() && unresolvedPaths.isEmpty() && pendingFileQueue.isEmpty()) {
                         break
                     }
-                    Thread.sleep(10)
+                    continue
                 }
-            } finally {
-                queuedReadBytes.addAndGet(-job.byteLen.toLong())
-                job.releaseAll()
+                try {
+                    val frame = try {
+                        SyncBinaryCodec.encodeBatch(job.items.map { it.first to it.second.buffer })
+                    } catch (_: OutOfMemoryError) {
+                        bufferPool.trimIdle(0L)
+                        System.gc()
+                        Thread.sleep(40L)
+                        SyncBinaryCodec.encodeBatch(job.items.map { it.first to it.second.buffer })
+                    }
+                    while (!cancelled.get() && !shutDown.get()) {
+                        if (remotePaused.get()) {
+                            Thread.sleep(20)
+                            continue
+                        }
+                        if (laneManager.sendOnBestLane(frame, laneIdx)) {
+                            winBytes += job.byteLen
+                            val now = System.currentTimeMillis()
+                            val elapsed = (now - winStart).coerceAtLeast(100L)
+                            val bps = (winBytes * 1000L) / elapsed
+                            if (elapsed >= 2000L) {
+                                winStart = now
+                                winBytes = 0L
+                            }
+                            val lastName = job.items.lastOrNull()?.first?.relativePath ?: ""
+                            onProgress(
+                                job.byteLen.toLong(),
+                                bps,
+                                currentReadBps.get(),
+                                queuedReadBytes.get(),
+                                lastName
+                            )
+                            break
+                        }
+                        Thread.sleep(10)
+                    }
+                } finally {
+                    queuedReadBytes.addAndGet(-job.byteLen.toLong())
+                    job.releaseAll()
+                }
+            }
+        } catch (_: InterruptedException) {
+        } catch (t: Throwable) {
+            if (!cancelled.get() && !shutDown.get()) {
+                onError("", t.message ?: "送信レーンエラー")
             }
         }
     }
 
     fun cancel() {
         cancelled.set(true)
+        pendingFileQueue.clear()
+        unresolvedPaths.clear()
         val leftover = ArrayList<OutboundJob>()
         queue.drainTo(leftover)
         for (j in leftover) j.releaseAll()
@@ -978,8 +1453,10 @@ class SenderReadPipeline(
     }
 
     fun shutdown() {
+        shutDown.set(true)
         cancel()
         readerExecutor.shutdownNow()
+        shaTxExecutor.shutdownNow()
         senderExecutor.shutdownNow()
     }
 }

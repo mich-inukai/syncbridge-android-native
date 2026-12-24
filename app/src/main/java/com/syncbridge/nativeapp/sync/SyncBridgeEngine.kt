@@ -1,10 +1,13 @@
 package com.syncbridge.nativeapp.sync
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.Settings
 import com.syncbridge.nativeapp.p2p.P2pLanNode
 import com.syncbridge.nativeapp.pipeline.DataLaneManager
@@ -19,20 +22,29 @@ import com.syncbridge.nativeapp.protocol.DeviceRole
 import com.syncbridge.nativeapp.protocol.DiagnosticLogEntry
 import com.syncbridge.nativeapp.protocol.DiffStatus
 import com.syncbridge.nativeapp.protocol.DiffSummary
+import com.syncbridge.nativeapp.protocol.DuplicateFileEntry
 import com.syncbridge.nativeapp.protocol.FileEntryMeta
 import com.syncbridge.nativeapp.protocol.FolderSummaryNode
 import com.syncbridge.nativeapp.protocol.LogLevel
 import com.syncbridge.nativeapp.protocol.ManifestEntry
 import com.syncbridge.nativeapp.protocol.PeerInfo
+import com.syncbridge.nativeapp.protocol.PeerPhaseInfo
 import com.syncbridge.nativeapp.protocol.PeerTransport
+import com.syncbridge.nativeapp.protocol.ReceiverDuplicateEntry
+import com.syncbridge.nativeapp.protocol.ReceiverDuplicateGroup
 import com.syncbridge.nativeapp.protocol.SavedFolderProfile
+import com.syncbridge.nativeapp.protocol.SenderDuplicateCandidate
+import com.syncbridge.nativeapp.protocol.SenderDuplicateGroup
+import com.syncbridge.nativeapp.protocol.StartupStoragePermissionRecord
 import com.syncbridge.nativeapp.protocol.StorageIoMode
 import com.syncbridge.nativeapp.protocol.SyncOptions
 import com.syncbridge.nativeapp.protocol.SyncRecord
 import com.syncbridge.nativeapp.protocol.SyncScope
 import com.syncbridge.nativeapp.protocol.TransferStatPoint
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,7 +59,13 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.OutputStream
+import java.net.URLConnection
+import java.nio.ByteBuffer
+import java.text.SimpleDateFormat
 import java.util.Collections
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
@@ -55,6 +73,8 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 data class SyncUiState(
     val serverUrl: String = "",
@@ -73,21 +93,35 @@ data class SyncUiState(
     val discoveredPeers: List<PeerInfo> = emptyList(),
     val incomingRequestId: String? = null,
     val incomingFromPeer: PeerInfo? = null,
+    val outgoingRequestId: String? = null,
+    val outgoingTargetPeer: PeerInfo? = null,
     val outgoingTargetName: String? = null,
     val pairError: String? = null,
     val folderName: String = "",
+    val activeProfileId: String? = null,
     val remoteFolderName: String = "",
     val scannedCount: Int = 0,
     val scannedTotalBytes: Long = 0L,
     val isScanning: Boolean = false,
     val scanDone: Boolean = false,
+    val scanTotalEstimate: Int? = null,
+    val folderError: String? = null,
+    val autoSyncSuppressed: Boolean = false,
+    val localFilesVersion: Int = 0,
+    val remoteFilesVersion: Int = 0,
     val isBusy: Boolean = false,
+    val progressPhase: String = "idle",
     val phase: String = "待機中",
     val activeFilePath: String = "",
+    val localActivePaths: List<String> = emptyList(),
+    val remoteActivePaths: List<String> = emptyList(),
+    val remotePhase: PeerPhaseInfo? = null,
     val totalFilesToCopy: Int = 0,
+    val candidateFiles: Int = 0,
     val completedFiles: Int = 0,
     val skippedFiles: Int = 0,
     val failedFiles: Int = 0,
+    val hashMismatchRetryCount: Int = 0,
     val transferredBytes: Long = 0L,
     val totalBytesToCopy: Long = 0L,
     val transferStartedAtMs: Long = 0L,
@@ -108,9 +142,14 @@ data class SyncUiState(
     val remoteFolders: List<FolderSummaryNode> = emptyList(),
     val selectedFolderPaths: Set<String> = emptySet(),
     val savedProfiles: List<SavedFolderProfile> = emptyList(),
+    val pendingRestoreProfile: SavedFolderProfile? = null,
     val coupledDevices: List<CoupledDeviceEntry> = emptyList(),
     val syncHistory: List<SyncRecord> = emptyList(),
     val copyResult: CopyResultSummary? = null,
+    val startupPermRecord: StartupStoragePermissionRecord? = null,
+    val startupPermDialogNeeded: Boolean = false,
+    val senderDuplicateGroups: List<SenderDuplicateGroup> = emptyList(),
+    val receiverDuplicateGroups: List<ReceiverDuplicateGroup> = emptyList(),
     val batteryOptimizationIgnored: Boolean = false,
     val logs: List<DiagnosticLogEntry> = emptyList()
 )
@@ -124,34 +163,71 @@ private enum class ActiveControlTransport {
 
 /**
  * Full SyncBridge Android Native Engine:
- * - P2P-first LAN discovery & 4-lane direct transport (NsdManager + UDP broadcast/multicast +
+ * - P2P-first LAN discovery & 2-lane shared direct transport (NsdManager + UDP broadcast/multicast +
  *   embedded RFC 6455 WebSocket server). No relay server required for device-to-device P2P.
- * - Optional Relay Server mode (off by default) for connecting with SyncBridge Web or across WAN.
+ * - Optional Relay Server mode for connecting with SyncBridge Web or across WAN.
  * - Dual storage I/O engine: direct POSIX File/FileChannel when All-Files permission is granted,
  *   with automatic fast DocumentsContract/ParcelFileDescriptor SAF fallback.
- * - Multi-worker parallel storage reader + parallel SHA-256 verification + real-time 4-series stats.
+ * - Multi-worker parallel storage reader + independent TX/RX SHA-256 threads overlapping I/O wait
+ *   gaps + real-time telemetry.
+ * - Full JSON snapshot + paginated file slice bridge for 1:1 WebView UI parity.
  */
 class SyncBridgeEngine(private val appContext: Context) {
     private val persistence = LocalPersistence(appContext)
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val hashCacheDb = SyncHashCacheDb(appContext)
+    private val coroutineErrorHandler = CoroutineExceptionHandler { _, t ->
+        appendLog(
+            LogLevel.WARN,
+            "sync",
+            "バックグラウンド処理例外を回避しました: ${t.message ?: t.javaClass.simpleName}"
+        )
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO + coroutineErrorHandler)
     private val scanExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SyncBridge-SafScanner").apply { isDaemon = true }
     }
+    private val logPersistExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SyncBridge-LogPersist").apply { isDaemon = true }
+    }
+    private val logLock = Any()
+    @Volatile
+    private var lastInfoLogPersistMs = 0L
+    @Volatile
+    private var lastFullLogPersistMs = 0L
 
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .build()
 
-    private val directPool = DirectBufferPool(maxPooledBytes = 128L * 1024L * 1024L)
+    private val directPool = DirectBufferPool(maxPooledBytes = 64L * 1024L * 1024L)
+    private data class PendingHashUpsertKey(
+        val role: DeviceRole,
+        val rootFolder: String,
+        val rootFolderName: String
+    )
+    private val hashCacheQueueLock = Any()
+    private val pendingHashUpserts = LinkedHashMap<PendingHashUpsertKey, LinkedHashMap<String, HashCacheEntryInput>>()
+    private val pendingHashDeletes = LinkedHashMap<Pair<DeviceRole, String>, LinkedHashSet<String>>()
+    private val hashCacheFlushScheduled = AtomicBoolean(false)
     private val deviceId = persistence.getDeviceId()
     private val tabId = UUID.randomUUID().toString()
 
     private var controlWs: WebSocket? = null
     private var p2pControlWs: WebSocket? = null
+    @Volatile
     private var safEngine: StorageSafEngine? = null
     private var rxPipeline: ReceiverWritePipeline? = null
     private var txPipeline: SenderReadPipeline? = null
+    private val pipelineLock = Any()
+
+    private val scanGeneration = AtomicInteger(0)
+    @Volatile
+    private var duplicateScanJob: Job? = null
+    @Volatile
+    private var cachedPersistedReadUris: Set<String> = emptySet()
+    @Volatile
+    private var cachedPersistedWriteUris: Set<String> = emptySet()
 
     @Volatile
     private var activeControlTransport = ActiveControlTransport.NONE
@@ -197,12 +273,21 @@ class SyncBridgeEngine(private val appContext: Context) {
         onHostDataBinary = { _, frame ->
             rxPipeline?.ingestFrame(frame)
         },
-        onLog = { msg -> appendLog(LogLevel.INFO, "p2p", msg) }
+        onLog = { msg ->
+            val lvl = when {
+                msg.contains("エラー") || msg.contains("例外") -> LogLevel.ERROR
+                msg.contains("失敗") || msg.contains("拒否") || msg.contains("切断") -> LogLevel.WARN
+                else -> LogLevel.INFO
+            }
+            appendLog(lvl, "p2p", msg)
+        }
     )
 
     // Pure in-memory file & manifest state (zero post-write UI storage I/O)
     @Volatile
-    private var localFiles: MutableList<FileEntryMeta> = ArrayList()
+    private var localFiles: List<FileEntryMeta> = emptyList()
+    @Volatile
+    private var remoteFilesList: List<FileEntryMeta> = emptyList()
     private val localFilesByPath = ConcurrentHashMap<String, FileEntryMeta>()
     private val destManifest = ConcurrentHashMap<String, ManifestEntry>()
     private val pendingWritten = ConcurrentHashMap<String, ManifestEntry>()
@@ -210,8 +295,16 @@ class SyncBridgeEngine(private val appContext: Context) {
     private val remoteManifest = ConcurrentHashMap<String, ManifestEntry>()
     private val computedSourceHashes = ConcurrentHashMap<String, String>()
     private val ackedPaths = ConcurrentHashMap.newKeySet<String>()
+    private val receiverWrittenPaths = ConcurrentHashMap.newKeySet<String>()
+    private val receiverHashMismatchRetryCount = AtomicInteger(0)
+    private val txMismatchFailedPaths = ConcurrentHashMap.newKeySet<String>()
     private val destIndexWaiters = ConcurrentHashMap<String, CompletableFuture<Unit>>()
-    private val verifyWaiters = ConcurrentHashMap<String, CompletableFuture<Pair<List<String>, Int>>>()
+    private val destHashesWaiters = ConcurrentHashMap<String, CompletableFuture<Map<String, String>>>()
+    private val verifyWaiters = ConcurrentHashMap<String, CompletableFuture<Triple<List<String>, Int, List<String>>>>()
+
+    private val localVersionGen = AtomicInteger(0)
+    private val remoteVersionGen = AtomicInteger(0)
+    private val localTotalBytes = AtomicLong(0L)
 
     @Volatile
     private var currentTransferId: String = ""
@@ -224,6 +317,8 @@ class SyncBridgeEngine(private val appContext: Context) {
     @Volatile
     private var lastTreeUiRefreshAt = 0L
     @Volatile
+    private var lastPhaseBroadcastAt = 0L
+    @Volatile
     private var activePlan: DiffSummary? = null
     @Volatile
     private var transferStartedAt = 0L
@@ -233,6 +328,10 @@ class SyncBridgeEngine(private val appContext: Context) {
     private var readStartLogged = false
     @Volatile
     private var writeStartLogged = false
+    @Volatile
+    private var lastTelemetrySentAt = 0L
+    @Volatile
+    private var remoteLaneSnapshots: List<LaneStatusSnapshot> = emptyList()
 
     private val _uiState = MutableStateFlow(
         SyncUiState(
@@ -246,7 +345,8 @@ class SyncBridgeEngine(private val appContext: Context) {
             savedProfiles = persistence.loadProfiles(),
             coupledDevices = persistence.loadCoupledDevices(),
             syncHistory = persistence.loadHistory(),
-            batteryOptimizationIgnored = checkBatteryOptimizationIgnored()
+            batteryOptimizationIgnored = checkBatteryOptimizationIgnored(),
+            logs = persistence.loadDiagnosticLogs()
         )
     )
     val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -254,6 +354,7 @@ class SyncBridgeEngine(private val appContext: Context) {
     init {
         p2pNode.start(buildSelfBeaconState())
         refreshP2pEndpointStatus()
+        attemptInitialFolderAutoRestore()
         if (_uiState.value.relayEnabled) {
             connect(silentIfOffline = true)
         }
@@ -265,11 +366,27 @@ class SyncBridgeEngine(private val appContext: Context) {
                 tick++
                 val s = _uiState.value
                 if (s.sessionId != null) {
+                    val snaps = laneManager.getSnapshots()
                     _uiState.update {
+                        val rxUsed = if (it.isBusy && it.role == DeviceRole.RECEIVER) {
+                            rxPipeline?.getBufferedBytes() ?: it.bufferUsedBytes
+                        } else {
+                            it.bufferUsedBytes
+                        }
+                        val rxPaused = if (it.isBusy && it.role == DeviceRole.RECEIVER) {
+                            rxPipeline?.isWritePaused() ?: it.writePaused
+                        } else {
+                            it.writePaused
+                        }
                         it.copy(
-                            laneSnapshots = laneManager.getSnapshots(),
+                            laneSnapshots = snaps,
+                            bufferUsedBytes = rxUsed,
+                            writePaused = rxPaused,
                             bufferHitRatePct = directPool.hitRatePercent()
                         )
+                    }
+                    if (s.isBusy && s.role == DeviceRole.SENDER) {
+                        emitSenderTelemetry(force = false)
                     }
                 }
                 if (s.isBusy && transferStartedAt > 0L) {
@@ -294,6 +411,76 @@ class SyncBridgeEngine(private val appContext: Context) {
         }
     }
 
+    private fun refreshPersistedUriCache() {
+        try {
+            val perms = appContext.contentResolver.persistedUriPermissions
+            val reads = HashSet<String>(perms.size)
+            val writes = HashSet<String>(perms.size)
+            for (p in perms) {
+                val uriStr = p.uri.toString()
+                if (p.isReadPermission) reads.add(uriStr)
+                if (p.isReadPermission && p.isWritePermission) writes.add(uriStr)
+            }
+            cachedPersistedReadUris = reads
+            cachedPersistedWriteUris = writes
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun getPersistedTreeUriSet(role: DeviceRole = _uiState.value.role, refresh: Boolean = false): Set<String> {
+        if (refresh || (cachedPersistedReadUris.isEmpty() && cachedPersistedWriteUris.isEmpty())) {
+            refreshPersistedUriCache()
+        }
+        return if (role == DeviceRole.SENDER) cachedPersistedReadUris else cachedPersistedWriteUris
+    }
+
+    private fun attemptInitialFolderAutoRestore() {
+        val state = _uiState.value
+        val persistedSet = getPersistedTreeUriSet(state.role, refresh = true)
+        val lastId = persistence.getLastProfileId(state.role)
+        val roleProfiles = state.savedProfiles.filter { it.role == state.role }
+        val preferred = roleProfiles.find { it.id == lastId } ?: roleProfiles.firstOrNull()
+
+        if (preferred != null && persistedSet.contains(preferred.treeUriString)) {
+            appendLog(LogLevel.INFO, "scan", "前回許可済みフォルダを自動復元します: ${preferred.folderName}")
+            _uiState.update {
+                it.copy(
+                    startupPermRecord = StartupStoragePermissionRecord(
+                        granted = true,
+                        persistent = true,
+                        storagePersisted = state.hasAllFilesAccess,
+                        method = "fsa",
+                        folderName = preferred.folderName,
+                        role = state.role,
+                        grantedAt = preferred.createdAt,
+                        lastVerifiedAt = System.currentTimeMillis()
+                    ),
+                    startupPermDialogNeeded = false,
+                    pendingRestoreProfile = null
+                )
+            }
+            selectFolderUri(Uri.parse(preferred.treeUriString), existingProfileId = preferred.id)
+            return
+        }
+
+        val needsPrompt = !persistence.isStartupPermDismissed() &&
+            (!state.hasAllFilesAccess && persistedSet.isEmpty())
+        _uiState.update {
+            it.copy(
+                pendingRestoreProfile = preferred,
+                startupPermRecord = StartupStoragePermissionRecord(
+                    granted = state.hasAllFilesAccess || persistedSet.isNotEmpty(),
+                    persistent = persistedSet.isNotEmpty() || state.hasAllFilesAccess,
+                    storagePersisted = state.hasAllFilesAccess,
+                    method = "fsa",
+                    folderName = preferred?.folderName,
+                    role = state.role
+                ),
+                startupPermDialogNeeded = needsPrompt
+            )
+        }
+    }
+
     private fun appendTransferStatSample(elapsedSec: Int) {
         lastStatSampleSec = elapsedSec
         _uiState.update { state ->
@@ -302,7 +489,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 speedBytesPerSec = if (state.writePaused) 0L else state.speedBps,
                 readBytesPerSec = state.readSpeedBps,
                 writeBytesPerSec = state.writeSpeedBps,
-                transferredBytes = state.transferredBytes
+                transferredBytes = state.transferredBytes,
+                timestamp = System.currentTimeMillis()
             )
             val cutoff = (elapsedSec - 600).coerceAtLeast(0)
             val trimmed = (state.transferStats.filter { it.elapsedSec >= cutoff } + point).takeLast(320)
@@ -319,7 +507,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 speedBps = 0L,
                 readSpeedBps = 0L,
                 writeSpeedBps = 0L,
-                transferStats = listOf(TransferStatPoint(0, 0L, 0L, 0L, 0L))
+                transferStats = listOf(TransferStatPoint(0, 0L, 0L, 0L, 0L, startedAt))
             )
         }
     }
@@ -334,7 +522,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 speedBytesPerSec = state.speedBps,
                 readBytesPerSec = state.readSpeedBps,
                 writeBytesPerSec = state.writeSpeedBps,
-                transferredBytes = state.transferredBytes
+                transferredBytes = state.transferredBytes,
+                timestamp = completedAt
             )
             val cutoff = (elapsedSec - 600).coerceAtLeast(0)
             val existing = state.transferStats.filter { it.elapsedSec >= cutoff && it.elapsedSec < elapsedSec }
@@ -400,7 +589,12 @@ class SyncBridgeEngine(private val appContext: Context) {
         _uiState.update {
             it.copy(
                 batteryOptimizationIgnored = checkBatteryOptimizationIgnored(),
-                hasAllFilesAccess = nowStorage
+                hasAllFilesAccess = nowStorage,
+                startupPermRecord = it.startupPermRecord?.copy(
+                    granted = nowStorage || activeTreeUri != null,
+                    storagePersisted = nowStorage,
+                    lastVerifiedAt = System.currentTimeMillis()
+                )
             )
         }
         if (!prevStorage && nowStorage && activeTreeUri != null) {
@@ -430,21 +624,126 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     fun appendLog(level: LogLevel, category: String, message: String, detail: String? = null) {
+        val now = System.currentTimeMillis()
         val entry = DiagnosticLogEntry(
             id = UUID.randomUUID().toString(),
-            timestamp = System.currentTimeMillis(),
+            timestamp = now,
             level = level,
             category = category,
             message = message,
             detail = detail
         )
-        _uiState.update { state ->
-            state.copy(logs = (listOf(entry) + state.logs).take(120))
+        val persistedSnapshot: List<DiagnosticLogEntry>
+        synchronized(logLock) {
+            var updated: List<DiagnosticLogEntry> = emptyList()
+            _uiState.update { state ->
+                updated = compactUiLogs(listOf(entry) + state.logs, 220)
+                state.copy(logs = updated)
+            }
+            persistedSnapshot = updated
+        }
+        val isErrorOrWarn = level == LogLevel.ERROR || level == LogLevel.WARN
+        val shouldRewriteAll = (isErrorOrWarn && now - lastFullLogPersistMs >= 1000L) ||
+            (!isErrorOrWarn && now - lastInfoLogPersistMs >= 2000L)
+        if (isErrorOrWarn || shouldRewriteAll) {
+            if (!isErrorOrWarn) lastInfoLogPersistMs = now
+            if (shouldRewriteAll) lastFullLogPersistMs = now
+            try {
+                logPersistExecutor.execute {
+                    if (isErrorOrWarn) {
+                        persistence.appendPersistentErrorLine(entry)
+                    }
+                    if (shouldRewriteAll) {
+                        persistence.saveDiagnosticLogs(persistedSnapshot)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
         }
     }
 
+    private fun compactUiLogs(list: List<DiagnosticLogEntry>, maxCount: Int): List<DiagnosticLogEntry> {
+        if (list.size <= maxCount) return list
+        val recentQuota = (maxCount * 2) / 3
+        val out = ArrayList<DiagnosticLogEntry>(maxCount)
+        val seen = HashSet<String>(maxCount)
+        for (i in 0 until recentQuota.coerceAtMost(list.size)) {
+            val item = list[i]
+            if (seen.add(item.id)) out.add(item)
+        }
+        for (i in recentQuota until list.size) {
+            if (out.size >= maxCount) break
+            val item = list[i]
+            if ((item.level == LogLevel.ERROR || item.level == LogLevel.WARN) && seen.add(item.id)) {
+                out.add(item)
+            }
+        }
+        if (out.size < maxCount) {
+            for (i in recentQuota until list.size) {
+                if (out.size >= maxCount) break
+                val item = list[i]
+                if (seen.add(item.id)) out.add(item)
+            }
+        }
+        return out
+    }
+
     fun clearLogs() {
-        _uiState.update { it.copy(logs = emptyList()) }
+        synchronized(logLock) {
+            _uiState.update { it.copy(logs = emptyList()) }
+        }
+        try {
+            logPersistExecutor.execute { persistence.clearDiagnosticLogs() }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun recordCrashSync(threadName: String, throwable: Throwable) {
+        val s = _uiState.value
+        val ctx = "role=${s.role.wireValue}, phase=${s.progressPhase}, folder=${s.folderName}, done=${s.completedFiles}/${s.totalFilesToCopy}"
+        persistence.writeCrashLogSync(threadName, throwable, ctx)
+    }
+
+    fun exportLogsToDownloads(webFormattedText: String, requestedFileName: String): Pair<Uri?, String?> {
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val cleanName = requestedFileName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifEmpty { "syncbridge-logs-$stamp.txt" }
+        return try {
+            val nativeTail = persistence.readRollingErrorLogTail()
+            val combined = buildString {
+                if (webFormattedText.isNotBlank()) {
+                    append(webFormattedText.trimEnd())
+                    append("\n\n")
+                }
+                append("=== Android Native Persistent Error & Crash Log ===\n")
+                if (nativeTail.isNotBlank()) {
+                    append(nativeTail.trimEnd())
+                    append('\n')
+                } else {
+                    append("(no native errors or crashes recorded)\n")
+                }
+            }
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, "text/plain")
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SyncBridge")
+            }
+            val resolver = appContext.contentResolver
+            val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null to "ダウンロード領域へのログ保存に失敗しました"
+            resolver.openOutputStream(outUri)?.use { out ->
+                out.write(combined.toByteArray(Charsets.UTF_8))
+                out.flush()
+            } ?: return null to "ログ出力ストリームを開けません"
+            appendLog(LogLevel.SUCCESS, "sync", "ログファイルを Downloads/SyncBridge へ保存しました: $cleanName")
+            outUri to null
+        } catch (t: Throwable) {
+            appendLog(LogLevel.ERROR, "sync", "ログファイル保存エラー: ${t.message ?: t.javaClass.simpleName}")
+            null to (t.message ?: "ログ保存エラー")
+        }
     }
 
     fun clearHistory() {
@@ -456,24 +755,103 @@ class SyncBridgeEngine(private val appContext: Context) {
         _uiState.update { it.copy(copyResult = null) }
     }
 
+    fun dismissDuplicateDialog(side: String) {
+        _uiState.update { state ->
+            if (side == "sender") state.copy(senderDuplicateGroups = emptyList())
+            else state.copy(receiverDuplicateGroups = emptyList())
+        }
+    }
+
+    fun dismissStartupDialog() {
+        persistence.setStartupPermDismissed(true)
+        _uiState.update { it.copy(startupPermDialogNeeded = false) }
+    }
+
+    fun markStartupStorageGranted() {
+        persistence.setStartupPermDismissed(true)
+        _uiState.update {
+            it.copy(
+                startupPermDialogNeeded = false,
+                startupPermRecord = StartupStoragePermissionRecord(
+                    granted = true,
+                    persistent = true,
+                    storagePersisted = StorageSafEngine.hasAllFilesAccess(appContext),
+                    method = "fsa",
+                    folderName = it.folderName.takeIf { f -> f.isNotEmpty() },
+                    role = it.role
+                )
+            )
+        }
+    }
+
     fun updateOptions(next: SyncOptions) {
         persistence.saveSyncOptions(next)
         _uiState.update { it.copy(options = next) }
     }
 
-    fun toggleFolderSelection(path: String) {
-        if (path.isEmpty()) return
-        _uiState.update { state ->
-            val next = state.selectedFolderPaths.toMutableSet()
-            if (!next.add(path)) {
-                next.remove(path)
-            }
-            state.copy(selectedFolderPaths = DiffAndTreeEngine.normalizeSelectedFolders(next.toList()).toSet())
+    fun updateOptionsFromJson(optionsJson: String) {
+        try {
+            val obj = JSONObject(optionsJson)
+            val prev = _uiState.value.options
+            val next = SyncOptions(
+                deleteRemoved = obj.optBoolean("deleteRemoved", prev.deleteRemoved),
+                verifyHashOnMtimeMismatch = obj.optBoolean("verifyHashOnMtimeMismatch", prev.verifyHashOnMtimeMismatch),
+                skipHiddenFiles = obj.optBoolean("skipHiddenFiles", prev.skipHiddenFiles)
+            )
+            updateOptions(next)
+        } catch (_: Throwable) {
         }
     }
 
-    fun clearFolderSelection() {
-        _uiState.update { it.copy(selectedFolderPaths = emptySet()) }
+    fun setDeviceName(name: String) {
+        val cleanName = name.trim().ifEmpty { "Android-Native" }.take(40)
+        persistence.saveDeviceName(cleanName)
+        _uiState.update { it.copy(deviceName = cleanName, pairError = null) }
+        sendPeerUpdate()
+    }
+
+    fun setRole(roleWire: String) {
+        val nextRole = DeviceRole.fromWire(roleWire)
+        if (_uiState.value.role == nextRole) return
+        persistence.saveRole(nextRole)
+        _uiState.update {
+            it.copy(
+                role = nextRole,
+                diffSummary = null,
+                senderDuplicateGroups = emptyList(),
+                receiverDuplicateGroups = emptyList()
+            )
+        }
+        sendPeerUpdate()
+        restoreRoleProfileIfPermitted(nextRole)
+    }
+
+    fun swapRoles() {
+        val nextRole = _uiState.value.role.toggled()
+        persistence.saveRole(nextRole)
+        _uiState.update {
+            it.copy(
+                role = nextRole,
+                diffSummary = null,
+                senderDuplicateGroups = emptyList(),
+                receiverDuplicateGroups = emptyList()
+            )
+        }
+        sendPeerUpdate()
+        appendLog(LogLevel.INFO, "sync", "役割を ${nextRole.wireValue} へ切り替えました")
+        restoreRoleProfileIfPermitted(nextRole)
+    }
+
+    private fun restoreRoleProfileIfPermitted(targetRole: DeviceRole) {
+        val persistedSet = getPersistedTreeUriSet(targetRole, refresh = true)
+        val lastId = persistence.getLastProfileId(targetRole)
+        val roleProfiles = _uiState.value.savedProfiles.filter { it.role == targetRole }
+        val preferred = roleProfiles.find { it.id == lastId } ?: roleProfiles.firstOrNull()
+        if (preferred != null && persistedSet.contains(preferred.treeUriString)) {
+            selectFolderUri(Uri.parse(preferred.treeUriString), existingProfileId = preferred.id)
+        } else {
+            _uiState.update { it.copy(pendingRestoreProfile = preferred) }
+        }
     }
 
     private fun toWsBase(httpUrl: String): String {
@@ -499,25 +877,6 @@ class SyncBridgeEngine(private val appContext: Context) {
             rebuildDiscoveredPeers()
             appendLog(LogLevel.INFO, "p2p", "純粋P2Pモード（中継サーバー無効）に切り替えました")
         }
-    }
-
-    fun updateConfig(serverUrl: String, deviceName: String, role: DeviceRole) {
-        val cleanName = deviceName.trim().ifEmpty { "Android-Native" }.take(40)
-        persistence.saveServerUrl(serverUrl.trim())
-        persistence.saveDeviceName(cleanName)
-        persistence.saveRole(role)
-        _uiState.update {
-            it.copy(serverUrl = serverUrl.trim(), deviceName = cleanName, role = role)
-        }
-        sendPeerUpdate()
-    }
-
-    fun swapRoles() {
-        val nextRole = _uiState.value.role.toggled()
-        persistence.saveRole(nextRole)
-        _uiState.update { it.copy(role = nextRole, diffSummary = null) }
-        sendPeerUpdate()
-        appendLog(LogLevel.INFO, "sync", "役割を ${nextRole.wireValue} へ切り替えました")
     }
 
     fun connect(silentIfOffline: Boolean = false) {
@@ -588,31 +947,30 @@ class SyncBridgeEngine(private val appContext: Context) {
     fun restoreProfile(profile: SavedFolderProfile) {
         try {
             val uri = Uri.parse(profile.treeUriString)
-            selectFolderUri(uri)
+            selectFolderUri(uri, existingProfileId = profile.id)
         } catch (t: Throwable) {
+            _uiState.update { it.copy(folderError = "保存済みフォルダを開けません: ${t.message}") }
             appendLog(LogLevel.ERROR, "scan", "保存済みフォルダを開けません: ${t.message}")
+        }
+    }
+
+    fun restoreProfileById(profileId: String) {
+        val profile = _uiState.value.savedProfiles.find { it.id == profileId }
+        if (profile != null) {
+            restoreProfile(profile)
         }
     }
 
     fun deleteProfile(id: String) {
         val updated = _uiState.value.savedProfiles.filterNot { it.id == id }
         persistence.saveProfiles(updated)
-        _uiState.update { it.copy(savedProfiles = updated) }
-    }
-
-    fun coupleDevice(partnerName: String) {
-        val cleanPartner = partnerName.trim().take(40)
-        val selfName = _uiState.value.deviceName.trim()
-        if (cleanPartner.isEmpty() || selfName.isEmpty()) return
-        if (cleanPartner == selfName) {
-            _uiState.update { it.copy(pairError = "この端末と同じ名前はカップリング登録できません") }
-            return
+        _uiState.update {
+            it.copy(
+                savedProfiles = updated,
+                pendingRestoreProfile = if (it.pendingRestoreProfile?.id == id) null else it.pendingRestoreProfile,
+                activeProfileId = if (it.activeProfileId == id) null else it.activeProfileId
+            )
         }
-        suppressedAutoPairDevices.remove(cleanPartner)
-        autoVerifyAttemptedAt.keys.removeAll { it.endsWith("::$cleanPartner") }
-        recordCoupledDevice(cleanPartner)
-        appendLog(LogLevel.SUCCESS, "pair", "カップリング登録しました: $selfName ↔ $cleanPartner")
-        maybeAutoConnectCoupledPeer(_uiState.value.discoveredPeers)
     }
 
     fun removeCoupledDevice(selfName: String, partnerName: String) {
@@ -624,238 +982,704 @@ class SyncBridgeEngine(private val appContext: Context) {
         appendLog(LogLevel.INFO, "pair", "カップリング解除: $selfName ↔ $partnerName")
     }
 
-    fun setAutoCoupleEnabled(enabled: Boolean) {
-        persistence.setAutoCoupleEnabled(enabled)
-        _uiState.update { it.copy(autoCoupleEnabled = enabled) }
-        if (enabled) {
-            autoVerifyAttemptedAt.clear()
-            suppressedAutoPairDevices.clear()
-            maybeAutoConnectCoupledPeer(_uiState.value.discoveredPeers)
-        }
-    }
-
-    fun connectCoupledPartner(partnerName: String) {
-        val target = _uiState.value.discoveredPeers.find {
-            it.deviceName.trim() == partnerName.trim() && !it.busy
-        }
-        if (target == null) {
-            _uiState.update {
-                it.copy(pairError = "「$partnerName」はまだ検出されていません（再検索をお試しください）")
-            }
-            refreshDiscovery()
+    fun rescanActiveFolder() {
+        val cur = _uiState.value
+        if (cur.isBusy) {
+            appendLog(LogLevel.WARN, "scan", "転送中のため再走査を実行できません")
             return
         }
-        requestPair(target.id)
-    }
-
-    fun rescanActiveFolder() {
-        val uri = activeTreeUri ?: return
-        selectFolderUri(uri)
-    }
-
-    fun selectFolderUri(treeUri: Uri) {
-        activeTreeUri = treeUri
-        val engine = StorageSafEngine(appContext, treeUri)
-        safEngine = engine
-
-        rxPipeline?.shutdown()
-        txPipeline?.shutdown()
-
-        rxPipeline = ReceiverWritePipeline(
-            safEngine = engine,
-            bufferPool = directPool,
-            onFlowControl = { used, cap, paused ->
-                sendControlJson(JSONObject().apply {
-                    put("type", "sync:flow-control")
-                    put("transferId", currentTransferId)
-                    put("usedBytes", used)
-                    put("capacityBytes", cap)
-                    put("paused", paused)
-                    put("writeBytesPerSec", _uiState.value.writeSpeedBps)
-                })
-                _uiState.update {
-                    it.copy(
-                        bufferUsedBytes = used,
-                        bufferCapacityBytes = cap,
-                        writePaused = paused,
-                        bufferHitRatePct = directPool.hitRatePercent()
-                    )
-                }
-            },
-            onFilesWrittenBatch = { writtenBatch ->
-                val ackArr = JSONArray()
-                for (item in writtenBatch) {
-                    val meta = FileEntryMeta(item.relativePath, item.destSize, item.destLastModified, item.sourceHash)
-                    localFilesByPath[item.relativePath] = meta
-                    pendingWritten[item.relativePath] = ManifestEntry(
-                        relativePath = item.relativePath,
-                        sourceSize = item.destSize,
-                        sourceLastModified = item.destLastModified,
-                        sourceHash = item.sourceHash,
-                        destSize = item.destSize,
-                        destLastModifiedAtBackup = item.destLastModified,
-                        backedUpAt = System.currentTimeMillis()
-                    )
-                    ackArr.put(JSONObject().apply {
-                        put("relativePath", item.relativePath)
-                        put("status", "written")
-                    })
-                }
-                val tid = writtenBatch.firstOrNull()?.transferId ?: currentTransferId
-                if (writtenBatch.size == 1) {
-                    val one = writtenBatch[0]
-                    sendControlJson(JSONObject().apply {
-                        put("type", "file:ack")
-                        put("transferId", tid)
-                        put("relativePath", one.relativePath)
-                        put("status", "written")
-                    })
-                } else {
-                    sendControlJson(JSONObject().apply {
-                        put("type", "file:ack-batch")
-                        put("transferId", tid)
-                        put("items", ackArr)
-                    })
-                }
-
-                val now = System.currentTimeMillis()
-                val snapshotFiles = localFilesByPath.values.toList()
-                val refreshTree = now - lastTreeUiRefreshAt >= 2500L
-                if (refreshTree) lastTreeUiRefreshAt = now
-
-                _uiState.update { state ->
-                    state.copy(
-                        completedFiles = (state.completedFiles + writtenBatch.size).coerceAtMost(
-                            state.totalFilesToCopy.coerceAtLeast(state.completedFiles + writtenBatch.size)
-                        ),
-                        scannedCount = snapshotFiles.size,
-                        localFolders = if (refreshTree) DiffAndTreeEngine.buildFolderSummaries(snapshotFiles) else state.localFolders
-                    )
-                }
-            },
-            onProgressBytes = { _, bps, totalWritten, activePath ->
-                if (!writeStartLogged && totalWritten > 0L) {
-                    writeStartLogged = true
-                    appendLog(
-                        LogLevel.INFO,
-                        "worker",
-                        "受信先書き込み開始 (${engine.ioMode.labelJa} + DirectBuffer): $activePath"
-                    )
-                }
-                _uiState.update {
-                    it.copy(
-                        transferredBytes = totalWritten,
-                        writeSpeedBps = bps,
-                        speedBps = bps,
-                        activeFilePath = activePath
-                    )
-                }
-            },
-            onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "書込エラー ($path): $err") }
-        )
-
-        txPipeline = SenderReadPipeline(
-            safEngine = engine,
-            bufferPool = directPool,
-            laneManager = laneManager,
-            onProgress = { delta, netSendBps, readBps, readQ, currentFile ->
-                if (!readStartLogged && delta > 0L) {
-                    readStartLogged = true
-                    appendLog(
-                        LogLevel.INFO,
-                        "worker",
-                        "並列読込 (${engine.ioMode.labelJa}) & 4レーン転送開始: $currentFile"
-                    )
-                }
-                _uiState.update {
-                    it.copy(
-                        transferredBytes = it.transferredBytes + delta,
-                        speedBps = netSendBps,
-                        readSpeedBps = readBps,
-                        readQueueBytes = readQ,
-                        activeFilePath = currentFile,
-                        phase = "送信中",
-                        bufferHitRatePct = directPool.hitRatePercent()
-                    )
-                }
-            },
-            onHashComputed = { relPath, sha -> computedSourceHashes[relPath] = sha },
-            onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "読込エラー ($path): $err") },
-            onAllEnqueued = {
-                appendLog(LogLevel.INFO, "sync", "全チャンク送信完了 — 書込後並列 SHA-256 検証を実行します")
-                scope.launch { finalizeSenderTransferAfterVerify() }
+        if (cur.isScanning) return
+        val uri = activeTreeUri ?: cur.activeProfileId?.let { pid ->
+            cur.savedProfiles.find { it.id == pid }?.treeUriString?.let {
+                try { Uri.parse(it) } catch (_: Throwable) { null }
             }
-        )
+        }
+        if (uri == null) {
+            _uiState.update { it.copy(folderError = "再走査対象のフォルダが見つかりません") }
+            appendLog(LogLevel.WARN, "scan", "再走査対象のフォルダ URI が未設定です")
+            return
+        }
+        selectFolderUri(uri, existingProfileId = cur.activeProfileId)
+    }
+
+    fun refreshDualTrees() {
+        sendLocalTree()
+        sendControlJson(JSONObject().put("type", "sync:request-tree"))
+    }
+
+    fun selectFolderUri(treeUri: Uri, existingProfileId: String? = null) {
+        if (_uiState.value.isBusy) {
+            appendLog(LogLevel.WARN, "scan", "転送中はフォルダを切り替え・再走査できません")
+            return
+        }
+        val myGen = scanGeneration.incrementAndGet()
+        duplicateScanJob?.cancel()
+        duplicateScanJob = null
+        val isSameFolderRescan = (activeTreeUri == treeUri)
+        activeTreeUri = treeUri
+        persistence.setStartupPermDismissed(true)
 
         _uiState.update {
+            val preservedName = if (isSameFolderRescan && it.folderName.isNotEmpty() && it.folderName != "走査準備中...") {
+                it.folderName
+            } else {
+                "走査準備中..."
+            }
             it.copy(
-                folderName = "走査準備中...",
-                ioMode = engine.ioMode,
+                folderName = preservedName,
                 isScanning = true,
                 scanDone = false,
-                phase = "高速走査中 (${engine.ioMode.labelJa})...",
-                diffSummary = null
+                scannedCount = 0,
+                scannedTotalBytes = 0L,
+                folderError = null,
+                startupPermDialogNeeded = false,
+                progressPhase = "scanning",
+                phase = "フォルダへアクセス中...",
+                diffSummary = null,
+                senderDuplicateGroups = emptyList(),
+                receiverDuplicateGroups = emptyList()
             )
         }
 
         scanExecutor.execute {
+            if (scanGeneration.get() != myGen) return@execute
             try {
+                refreshPersistedUriCache()
+                val hasAllFiles = StorageSafEngine.hasAllFilesAccess(appContext)
+                var engine: StorageSafEngine? = null
+
+                synchronized(pipelineLock) {
+                    if (scanGeneration.get() != myGen) return@execute
+                    val existing = safEngine
+                    if (existing != null && existing.matchesTreeAndMode(treeUri, hasAllFiles) && rxPipeline != null && txPipeline != null) {
+                        existing.clearCaches()
+                        engine = existing
+                    } else {
+                        try {
+                            rxPipeline?.shutdown()
+                        } catch (_: Throwable) {
+                        }
+                        try {
+                            txPipeline?.shutdown()
+                        } catch (_: Throwable) {
+                        }
+                        rxPipeline = null
+                        txPipeline = null
+
+                        val created = StorageSafEngine(appContext, treeUri)
+                        if (scanGeneration.get() != myGen) return@execute
+                        safEngine = created
+                        engine = created
+                        val pipelineRootKey = treeUri.toString()
+
+                        rxPipeline = ReceiverWritePipeline(
+                        safEngine = created,
+                        bufferPool = directPool,
+                        onFlowControl = { used, cap, paused ->
+                            sendControlJson(JSONObject().apply {
+                                put("type", "sync:flow-control")
+                                put("transferId", currentTransferId)
+                                put("usedBytes", used)
+                                put("capacityBytes", cap)
+                                put("paused", paused)
+                                put("writeBytesPerSec", _uiState.value.writeSpeedBps)
+                            })
+                            _uiState.update {
+                                it.copy(
+                                    bufferUsedBytes = used,
+                                    bufferCapacityBytes = cap,
+                                    writePaused = paused,
+                                    bufferHitRatePct = directPool.hitRatePercent()
+                                )
+                            }
+                        },
+                        onFilesWrittenBatch = { writtenBatch ->
+                            val ackArr = JSONArray()
+                            val cacheEntries = ArrayList<HashCacheEntryInput>(writtenBatch.size)
+                            var deltaBytes = 0L
+                            for (item in writtenBatch) {
+                                val meta = FileEntryMeta(item.relativePath, item.destSize, item.destLastModified, item.sourceHash)
+                                val prev = localFilesByPath.put(item.relativePath, meta)
+                                deltaBytes += item.destSize - (prev?.size ?: 0L)
+                                receiverWrittenPaths.add(item.relativePath)
+                                if (!item.sourceHash.isNullOrEmpty()) {
+                                    cacheEntries.add(
+                                        HashCacheEntryInput(
+                                            relativePath = item.relativePath,
+                                            size = item.destSize,
+                                            lastModified = item.destLastModified,
+                                            sha256 = item.sourceHash
+                                        )
+                                    )
+                                }
+                                pendingWritten[item.relativePath] = ManifestEntry(
+                                    relativePath = item.relativePath,
+                                    sourceSize = item.destSize,
+                                    sourceLastModified = item.destLastModified,
+                                    sourceHash = item.sourceHash,
+                                    destSize = item.destSize,
+                                    destLastModifiedAtBackup = item.destLastModified,
+                                    backedUpAt = System.currentTimeMillis()
+                                )
+                                ackArr.put(JSONObject().apply {
+                                    put("relativePath", item.relativePath)
+                                    put("status", "written")
+                                })
+                            }
+                            val updatedTotalBytes = if (deltaBytes != 0L) {
+                                localTotalBytes.addAndGet(deltaBytes)
+                            } else {
+                                localTotalBytes.get()
+                            }
+                            if (cacheEntries.isNotEmpty()) {
+                                val folderLabel = _uiState.value.folderName.takeIf { it.isNotEmpty() && it != "走査準備中..." }
+                                    ?: created.getRootFolderName()
+                                persistHashCacheEntriesAsync(DeviceRole.RECEIVER, pipelineRootKey, folderLabel, cacheEntries)
+                            }
+                            rxPipeline?.forgetVerifiedHashes(writtenBatch.map { it.relativePath })
+                            val tid = writtenBatch.firstOrNull()?.transferId ?: currentTransferId
+                            if (writtenBatch.size == 1) {
+                                val one = writtenBatch[0]
+                                sendControlJson(JSONObject().apply {
+                                    put("type", "file:ack")
+                                    put("transferId", tid)
+                                    put("relativePath", one.relativePath)
+                                    put("status", "written")
+                                })
+                            } else {
+                                sendControlJson(JSONObject().apply {
+                                    put("type", "file:ack-batch")
+                                    put("transferId", tid)
+                                    put("acks", ackArr)
+                                    put("items", ackArr)
+                                })
+                            }
+
+                            _uiState.update { state ->
+                                state.copy(
+                                    completedFiles = receiverWrittenPaths.size,
+                                    scannedCount = localFilesByPath.size,
+                                    scannedTotalBytes = updatedTotalBytes.coerceAtLeast(0L)
+                                )
+                            }
+                        },
+                        onHashMismatch = { tid, relPath, expectedHash, actualHash ->
+                            receiverWrittenPaths.remove(relPath)
+                            val removedMeta = localFilesByPath.remove(relPath)
+                            val updatedTotalBytes = if (removedMeta != null) {
+                                localTotalBytes.addAndGet(-removedMeta.size)
+                            } else {
+                                localTotalBytes.get()
+                            }
+                            pendingWritten.remove(relPath)
+                            destManifest.remove(relPath)
+                            deleteHashCacheEntriesAsync(DeviceRole.RECEIVER, pipelineRootKey, listOf(relPath))
+                            val retryCnt = receiverHashMismatchRetryCount.incrementAndGet()
+                            _uiState.update { state ->
+                                state.copy(
+                                    completedFiles = receiverWrittenPaths.size,
+                                    hashMismatchRetryCount = retryCnt,
+                                    scannedCount = localFilesByPath.size,
+                                    scannedTotalBytes = updatedTotalBytes.coerceAtLeast(0L)
+                                )
+                            }
+                            appendLog(
+                                LogLevel.WARN,
+                                "sync",
+                                "書込後SHA-256不一致のため書込ファイルを削除し再送信要求: $relPath"
+                            )
+                            sendControlJson(JSONObject().apply {
+                                put("type", "file:ack")
+                                put("transferId", tid)
+                                put("relativePath", relPath)
+                                put("status", "hash_mismatch")
+                                put("expectedHash", expectedHash)
+                                put("actualHash", actualHash)
+                            })
+                        },
+                        onProgressBytes = { _, bps, totalWritten, activePath ->
+                            if (!writeStartLogged && totalWritten > 0L) {
+                                writeStartLogged = true
+                                appendLog(
+                                    LogLevel.INFO,
+                                    "worker",
+                                    "受信先書き込み開始 (${created.ioMode.labelJa} + DirectBuffer): $activePath"
+                                )
+                            }
+                            val activeList = if (activePath.isNotEmpty()) listOf(activePath) else emptyList()
+                            _uiState.update {
+                                it.copy(
+                                    transferredBytes = totalWritten,
+                                    writeSpeedBps = bps,
+                                    speedBps = bps,
+                                    activeFilePath = activePath,
+                                    localActivePaths = activeList
+                                )
+                            }
+                        },
+                        onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "書込エラー ($path): $err") }
+                    )
+
+                    txPipeline = SenderReadPipeline(
+                        safEngine = created,
+                        bufferPool = directPool,
+                        laneManager = laneManager,
+                        onProgress = { delta, netSendBps, readBps, readQ, currentFile ->
+                            if (!readStartLogged && delta > 0L) {
+                                readStartLogged = true
+                                appendLog(
+                                    LogLevel.INFO,
+                                    "worker",
+                                    "並列読込 (${created.ioMode.labelJa}) & 2レーン共有転送開始: $currentFile"
+                                )
+                            }
+                            val activeList = if (currentFile.isNotEmpty()) listOf(currentFile) else emptyList()
+                            _uiState.update {
+                                it.copy(
+                                    transferredBytes = it.transferredBytes + delta,
+                                    speedBps = netSendBps,
+                                    readSpeedBps = readBps,
+                                    readQueueBytes = readQ,
+                                    activeFilePath = currentFile,
+                                    localActivePaths = activeList,
+                                    progressPhase = "transferring",
+                                    phase = "転送中: $currentFile",
+                                    bufferHitRatePct = directPool.hitRatePercent()
+                                )
+                            }
+                            emitSenderTelemetry(force = false)
+                        },
+                        onHashComputed = { relPath, sha ->
+                            computedSourceHashes[relPath] = sha
+                            val existingMeta = localFilesByPath[relPath]
+                            if (existingMeta != null) {
+                                if (existingMeta.hash != sha) {
+                                    localFilesByPath[relPath] = existingMeta.copy(hash = sha)
+                                }
+                                if (sha.isNotEmpty()) {
+                                    val folderLabel = _uiState.value.folderName.takeIf { it.isNotEmpty() && it != "走査準備中..." }
+                                        ?: created.getRootFolderName()
+                                    persistHashCacheEntriesAsync(
+                                        DeviceRole.SENDER,
+                                        pipelineRootKey,
+                                        folderLabel,
+                                        listOf(
+                                            HashCacheEntryInput(
+                                                relativePath = relPath,
+                                                size = existingMeta.size,
+                                                lastModified = existingMeta.lastModified,
+                                                sha256 = sha
+                                            )
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                        onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "読込エラー ($path): $err") },
+                        onAllEnqueued = {
+                            appendLog(LogLevel.INFO, "sync", "全ファイル送信・受信ACK確認完了 — 最終検証を実行します")
+                            scope.launch { finalizeSenderTransferAfterVerify() }
+                        }
+                    )
+                    }
+                }
+
+                val activeEngine = engine ?: return@execute
+                if (scanGeneration.get() != myGen) return@execute
+
                 val t0 = System.currentTimeMillis()
-                val folderName = engine.getRootFolderName()
-                _uiState.update { it.copy(folderName = folderName) }
-                appendLog(LogLevel.INFO, "scan", "スキャン開始 [${engine.ioMode.labelJa}]: $folderName")
-                val manifest = engine.readManifest()
+                val folderName = activeEngine.getRootFolderName()
+                _uiState.update {
+                    it.copy(
+                        folderName = folderName,
+                        ioMode = activeEngine.ioMode,
+                        phase = "高速走査中 (${activeEngine.ioMode.labelJa})..."
+                    )
+                }
+                emitPhaseUpdate("scanning", "ローカルフォルダをスキャン中...")
+                appendLog(LogLevel.INFO, "scan", "スキャン開始 [${activeEngine.ioMode.labelJa}]: $folderName")
+
+                val manifest = activeEngine.readManifest()
+                if (scanGeneration.get() != myGen) return@execute
                 destManifest.clear()
                 destManifest.putAll(manifest)
 
-                val files = engine.scanAllFiles(skipHidden = _uiState.value.options.skipHiddenFiles) { count, total ->
-                    _uiState.update { it.copy(scannedCount = count, scannedTotalBytes = total) }
+                val lastScanUiUpdateAt = AtomicLong(0L)
+                val files = activeEngine.scanAllFiles(
+                    skipHidden = _uiState.value.options.skipHiddenFiles,
+                    isCancelled = { scanGeneration.get() != myGen }
+                ) { count, total ->
+                    if (scanGeneration.get() != myGen) return@scanAllFiles
+                    val now = System.currentTimeMillis()
+                    val prev = lastScanUiUpdateAt.get()
+                    if (now - prev >= 120L && lastScanUiUpdateAt.compareAndSet(prev, now)) {
+                        _uiState.update { it.copy(scannedCount = count, scannedTotalBytes = total) }
+                    }
                 }
-                localFiles = files.toMutableList()
+                if (scanGeneration.get() != myGen) return@execute
+
+                val currentRole = _uiState.value.role
+                val rootKey = treeUri.toString()
+                flushPendingHashCacheSync()
+                val reconcile = try {
+                    hashCacheDb.reconcileScannedFiles(
+                        role = currentRole,
+                        rootFolder = rootKey,
+                        rootFolderName = folderName,
+                        scannedFiles = files,
+                        skipHiddenFiles = _uiState.value.options.skipHiddenFiles
+                    )
+                } catch (_: Throwable) {
+                    ReconcileScanResult(files = files, hitCount = 0, prunedCount = 0)
+                }
+                val hydratedFiles = reconcile.files
+
+                localFiles = hydratedFiles
                 localFilesByPath.clear()
-                for (f in files) localFilesByPath[f.relativePath] = f
-                val totalBytes = files.sumOf { it.size }
-                val folders = DiffAndTreeEngine.buildFolderSummaries(files)
+                for (f in hydratedFiles) localFilesByPath[f.relativePath] = f
+                val totalBytes = hydratedFiles.sumOf { it.size }
+                localTotalBytes.set(totalBytes)
+                val folders = DiffAndTreeEngine.buildFolderSummaries(hydratedFiles)
                 val scanMs = (System.currentTimeMillis() - t0).coerceAtLeast(1L)
 
-                saveOrUpdateProfile(
-                    role = _uiState.value.role,
+                val savedId = saveOrUpdateProfile(
+                    role = currentRole,
                     folderName = folderName,
-                    treeUriString = treeUri.toString(),
-                    fileCount = files.size,
-                    totalBytes = totalBytes
+                    treeUriString = rootKey,
+                    fileCount = hydratedFiles.size,
+                    totalBytes = totalBytes,
+                    preferredId = existingProfileId
                 )
+                persistence.saveLastProfileId(currentRole, savedId)
+                val nextVer = localVersionGen.incrementAndGet()
+
+                if (scanGeneration.get() != myGen) return@execute
 
                 _uiState.update {
                     it.copy(
                         isScanning = false,
                         scanDone = true,
-                        ioMode = engine.ioMode,
-                        scannedCount = files.size,
+                        ioMode = activeEngine.ioMode,
+                        activeProfileId = savedId,
+                        pendingRestoreProfile = null,
+                        scannedCount = hydratedFiles.size,
                         scannedTotalBytes = totalBytes,
+                        localFilesVersion = nextVer,
                         localFolders = folders,
-                        phase = "走査完了 (${files.size}件 · ${scanMs}ms)"
+                        progressPhase = "idle",
+                        phase = "走査完了 (${hydratedFiles.size}件 · ${scanMs}ms)",
+                        startupPermRecord = StartupStoragePermissionRecord(
+                            granted = true,
+                            persistent = true,
+                            storagePersisted = StorageSafEngine.hasAllFilesAccess(appContext),
+                            method = "fsa",
+                            folderName = folderName,
+                            role = it.role,
+                            grantedAt = System.currentTimeMillis(),
+                            lastVerifiedAt = System.currentTimeMillis()
+                        )
                     )
+                }
+                val cacheNote = if (reconcile.hitCount > 0 || reconcile.prunedCount > 0) {
+                    " / DBキャッシュ一致:${reconcile.hitCount}件 不在削除:${reconcile.prunedCount}件"
+                } else {
+                    ""
                 }
                 appendLog(
                     LogLevel.SUCCESS,
                     "scan",
-                    "スキャン完了 [${engine.ioMode.labelJa}]: $folderName (${files.size}件 / ${scanMs}ms)"
+                    "スキャン完了 [${activeEngine.ioMode.labelJa}]: $folderName (${hydratedFiles.size}件 / ${scanMs}ms$cacheNote)"
                 )
+                emitPhaseUpdate("idle", "スキャン完了 (${hydratedFiles.size}件)")
                 sendPeerUpdate()
                 sendControlJson(JSONObject().apply {
                     put("type", "sync:scan-complete")
                     put("role", _uiState.value.role.wireValue)
                     put("folderName", folderName)
-                    put("fileCount", files.size)
+                    put("fileCount", hydratedFiles.size)
                     put("totalBytes", totalBytes)
                 })
                 sendLocalTree()
+                duplicateScanJob = scope.launch { scanDuplicateCandidatesAsync(activeEngine, hydratedFiles, myGen) }
                 maybeTriggerAutoTransfer()
             } catch (t: Throwable) {
-                _uiState.update { it.copy(isScanning = false, phase = "スキャン失敗") }
-                appendLog(LogLevel.ERROR, "scan", "スキャンエラー: ${t.message}")
+                if (scanGeneration.get() == myGen) {
+                    _uiState.update {
+                        it.copy(
+                            isScanning = false,
+                            folderName = if (it.folderName == "走査準備中...") "" else it.folderName,
+                            folderError = t.message ?: "フォルダアクセスまたは走査に失敗しました",
+                            progressPhase = "error",
+                            phase = "スキャン失敗"
+                        )
+                    }
+                    appendLog(LogLevel.ERROR, "scan", "スキャンエラー: ${t.message ?: t.javaClass.simpleName}")
+                }
             }
+        }
+    }
+
+    private fun scanDuplicateCandidatesAsync(engine: StorageSafEngine, files: List<FileEntryMeta>, myGen: Int) {
+        try {
+            if (scanGeneration.get() != myGen) return
+            if (files.size < 2 || files.size > 15000) return
+            val bySize = files.filter { it.size > 0L }.groupBy { it.size }.filterValues { it.size >= 2 }
+            if (bySize.isEmpty()) return
+
+            val candidateFiles = bySize.values.flatten()
+            if (candidateFiles.size > 600) return // Guard huge homogeneous pools
+
+            val hashedBySha = HashMap<String, MutableList<FileEntryMeta>>()
+            val newlyHashedEntries = ArrayList<HashCacheEntryInput>()
+            val currentRole = _uiState.value.role
+            for (f in candidateFiles) {
+                if (scanGeneration.get() != myGen) return
+                try {
+                    val existingHash = f.hash
+                    val sha = if (!existingHash.isNullOrEmpty()) {
+                        existingHash
+                    } else {
+                        val (_, computed) = engine.computeSha256Direct(f.relativePath, directPool, f.size) {
+                            scanGeneration.get() != myGen
+                        }
+                        if (scanGeneration.get() == myGen && computed.isNotEmpty()) {
+                            localFilesByPath[f.relativePath]?.let { cur ->
+                                localFilesByPath[f.relativePath] = cur.copy(hash = computed)
+                            }
+                            newlyHashedEntries.add(
+                                HashCacheEntryInput(
+                                    relativePath = f.relativePath,
+                                    size = f.size,
+                                    lastModified = f.lastModified,
+                                    sha256 = computed
+                                )
+                            )
+                        }
+                        computed
+                    }
+                    if (sha.isNotEmpty()) {
+                        hashedBySha.getOrPut(sha) { ArrayList(2) }.add(f.copy(hash = sha))
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            if (scanGeneration.get() != myGen) return
+            if (newlyHashedEntries.isNotEmpty()) {
+                localFiles = localFilesByPath.values.sortedBy { it.relativePath }
+                persistHashCacheEntriesAsync(
+                    role = currentRole,
+                    rootFolder = activeTreeUri?.toString(),
+                    rootFolderName = _uiState.value.folderName,
+                    entries = newlyHashedEntries
+                )
+            }
+            if (currentRole == DeviceRole.SENDER) {
+                val groups = ArrayList<SenderDuplicateGroup>()
+                for ((sha, list) in hashedBySha) {
+                    if (list.size < 2) continue
+                    val sorted = list.sortedWith(compareBy<FileEntryMeta> { it.lastModified }.thenBy { it.relativePath })
+                    val keep = sorted.first()
+                    val keepEntry = toDuplicateFileEntry(keep)
+                    val candidates = sorted.drop(1).map { item ->
+                        SenderDuplicateCandidate(
+                            entry = toDuplicateFileEntry(item),
+                            isNewer = item.lastModified > keep.lastModified,
+                            copySkipped = false
+                        )
+                    }
+                    groups.add(
+                        SenderDuplicateGroup(
+                            groupId = "src-${sha.take(12)}-${keep.size}",
+                            hash = sha,
+                            size = keep.size,
+                            keepFile = keepEntry,
+                            candidates = candidates
+                        )
+                    )
+                }
+                if (groups.isNotEmpty() && scanGeneration.get() == myGen) {
+                    _uiState.update { it.copy(senderDuplicateGroups = groups) }
+                    appendLog(LogLevel.INFO, "scan", "送信元で重複ファイルグループを ${groups.size}件 検出しました")
+                }
+            } else {
+                val groups = ArrayList<ReceiverDuplicateGroup>()
+                for ((sha, list) in hashedBySha) {
+                    if (list.size < 2) continue
+                    val sorted = list.sortedWith(compareBy<FileEntryMeta> { it.lastModified }.thenBy { it.relativePath })
+                    val oldest = sorted.first().lastModified
+                    val hasNewer = sorted.any { it.lastModified > oldest }
+                    val kind = if (hasNewer) "newer_available" else "same_date_diff_folders"
+                    val entries = sorted.mapIndexed { idx, item ->
+                        ReceiverDuplicateEntry(
+                            entry = toDuplicateFileEntry(item),
+                            isOldest = idx == 0
+                        )
+                    }
+                    groups.add(
+                        ReceiverDuplicateGroup(
+                            groupId = "dst-${sha.take(12)}-${sorted.first().size}",
+                            hash = sha,
+                            size = sorted.first().size,
+                            kind = kind,
+                            oldestLastModified = oldest,
+                            entries = entries
+                        )
+                    )
+                }
+                if (groups.isNotEmpty() && scanGeneration.get() == myGen) {
+                    _uiState.update { it.copy(receiverDuplicateGroups = groups) }
+                    appendLog(LogLevel.INFO, "scan", "受信先で重複ファイルグループを ${groups.size}件 検出しました")
+                }
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun toDuplicateFileEntry(meta: FileEntryMeta): DuplicateFileEntry {
+        val slash = meta.relativePath.lastIndexOf('/')
+        val folderPath = if (slash > 0) meta.relativePath.substring(0, slash) else ""
+        val fileName = if (slash >= 0) meta.relativePath.substring(slash + 1) else meta.relativePath
+        return DuplicateFileEntry(
+            relativePath = meta.relativePath,
+            folderPath = folderPath,
+            fileName = fileName,
+            size = meta.size,
+            lastModified = meta.lastModified
+        )
+    }
+
+    fun deleteSourceFilesJson(pathsJson: String): String {
+        val engine = safEngine ?: return "{\"deletedPaths\":[]}"
+        val arr = try { JSONArray(pathsJson) } catch (_: Throwable) { return "{\"deletedPaths\":[]}" }
+        val deleted = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val rel = arr.optString(i)
+            if (rel.isNotEmpty() && engine.deleteRelativeFile(rel)) {
+                localFilesByPath.remove(rel)
+                deleted.add(rel)
+            }
+        }
+        if (deleted.isNotEmpty()) {
+            deleteHashCacheEntriesAsync(DeviceRole.SENDER, activeTreeUri?.toString(), deleted)
+            val nextList = localFilesByPath.values.sortedBy { it.relativePath }
+            localFiles = nextList
+            val nextTotal = nextList.sumOf { it.size }
+            localTotalBytes.set(nextTotal)
+            val ver = localVersionGen.incrementAndGet()
+            val delSet = deleted.toHashSet()
+            _uiState.update { state ->
+                val nextGroups = state.senderDuplicateGroups.mapNotNull { g ->
+                    if (delSet.contains(g.keepFile.relativePath)) null
+                    else {
+                        val rem = g.candidates.filterNot { delSet.contains(it.entry.relativePath) }
+                        if (rem.isEmpty()) null else g.copy(candidates = rem)
+                    }
+                }
+                state.copy(
+                    scannedCount = nextList.size,
+                    scannedTotalBytes = nextTotal,
+                    localFilesVersion = ver,
+                    localFolders = DiffAndTreeEngine.buildFolderSummaries(nextList),
+                    senderDuplicateGroups = nextGroups
+                )
+            }
+            sendLocalTree()
+            sendPeerUpdate()
+        }
+        return JSONObject().put("deletedPaths", JSONArray(deleted)).toString()
+    }
+
+    fun deleteDestFilesJson(pathsJson: String): String {
+        val engine = safEngine ?: return "{\"deletedPaths\":[]}"
+        val arr = try { JSONArray(pathsJson) } catch (_: Throwable) { return "{\"deletedPaths\":[]}" }
+        val deleted = ArrayList<String>()
+        for (i in 0 until arr.length()) {
+            val rel = arr.optString(i)
+            if (rel.isNotEmpty() && engine.deleteRelativeFile(rel)) {
+                localFilesByPath.remove(rel)
+                destManifest.remove(rel)
+                deleted.add(rel)
+            }
+        }
+        if (deleted.isNotEmpty()) {
+            deleteHashCacheEntriesAsync(DeviceRole.RECEIVER, activeTreeUri?.toString(), deleted)
+            val nextList = localFilesByPath.values.sortedBy { it.relativePath }
+            localFiles = nextList
+            val nextTotal = nextList.sumOf { it.size }
+            localTotalBytes.set(nextTotal)
+            val ver = localVersionGen.incrementAndGet()
+            val delSet = deleted.toHashSet()
+            scope.launch {
+                try { engine.writeManifest(destManifest) } catch (_: Throwable) {}
+            }
+            _uiState.update { state ->
+                val nextGroups = state.receiverDuplicateGroups.mapNotNull { g ->
+                    val rem = g.entries.filterNot { delSet.contains(it.entry.relativePath) }
+                    if (rem.size < 2) null else g.copy(entries = rem)
+                }
+                state.copy(
+                    scannedCount = nextList.size,
+                    scannedTotalBytes = nextTotal,
+                    localFilesVersion = ver,
+                    localFolders = DiffAndTreeEngine.buildFolderSummaries(nextList),
+                    receiverDuplicateGroups = nextGroups
+                )
+            }
+            sendLocalTree()
+            sendPeerUpdate()
+        }
+        return JSONObject().put("deletedPaths", JSONArray(deleted)).toString()
+    }
+
+    fun exportAndOpenDestFile(relativePath: String): Pair<Uri?, String?> {
+        val engine = safEngine ?: return null to "フォルダが選択されていません"
+        val cleanName = relativePath.substringAfterLast('/').ifEmpty { "file" }
+        val ext = cleanName.substringAfterLast('.', "").lowercase()
+        val mime = URLConnection.guessContentTypeFromName(cleanName) ?: when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "mp4" -> "video/mp4"
+            "pdf" -> "application/pdf"
+            "txt", "log", "json", "md" -> "text/plain"
+            else -> "application/octet-stream"
+        }
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/SyncBridge")
+            }
+            val resolver = appContext.contentResolver
+            val outUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: return null to "ダウンロード領域への保存に失敗しました"
+            val (handle, channel) = engine.openReadChannel(relativePath)
+            handle.use {
+                resolver.openOutputStream(outUri)?.use { out: OutputStream ->
+                    val pooled = directPool.acquire(1024 * 1024)
+                    try {
+                        val buf: ByteBuffer = pooled.buffer
+                        val scratch = ByteArray(1024 * 1024)
+                        while (true) {
+                            buf.clear()
+                            val n = channel.read(buf)
+                            if (n <= 0) break
+                            buf.flip()
+                            val len = buf.remaining()
+                            buf.get(scratch, 0, len)
+                            out.write(scratch, 0, len)
+                        }
+                        out.flush()
+                    } finally {
+                        pooled.release()
+                    }
+                } ?: return null to "出力ストリームを開けません"
+            }
+            appendLog(LogLevel.SUCCESS, "sync", "ファイルを Downloads/SyncBridge へ保存しました: $cleanName")
+            outUri to mime
+        } catch (t: Throwable) {
+            appendLog(LogLevel.ERROR, "sync", "ファイル取得エラー ($relativePath): ${t.message}")
+            null to (t.message ?: "取得エラー")
         }
     }
 
@@ -864,23 +1688,31 @@ class SyncBridgeEngine(private val appContext: Context) {
         folderName: String,
         treeUriString: String,
         fileCount: Int,
-        totalBytes: Long
-    ) {
+        totalBytes: Long,
+        preferredId: String? = null
+    ): String {
         val current = _uiState.value.savedProfiles.toMutableList()
-        val idx = current.indexOfFirst { it.role == role && it.treeUriString == treeUriString }
+        val idx = current.indexOfFirst {
+            (preferredId != null && it.id == preferredId) || (it.role == role && it.treeUriString == treeUriString)
+        }
+        val now = System.currentTimeMillis()
+        val id = if (idx >= 0) current[idx].id else UUID.randomUUID().toString()
         val entry = SavedFolderProfile(
-            id = if (idx >= 0) current[idx].id else UUID.randomUUID().toString(),
+            id = id,
             role = role,
             folderName = folderName,
             treeUriString = treeUriString,
-            lastSyncAt = System.currentTimeMillis(),
+            lastSyncAt = now,
             lastFileCount = fileCount,
-            lastTotalBytes = totalBytes
+            lastTotalBytes = totalBytes,
+            createdAt = if (idx >= 0 && current[idx].createdAt > 0L) current[idx].createdAt else now,
+            lastPeerName = _uiState.value.partnerPeer?.deviceName ?: if (idx >= 0) current[idx].lastPeerName else null
         )
         if (idx >= 0) current[idx] = entry else current.add(0, entry)
         val trimmed = current.take(12)
         persistence.saveProfiles(trimmed)
         _uiState.update { it.copy(savedProfiles = trimmed) }
+        return id
     }
 
     private fun recordCoupledDevice(partnerName: String) {
@@ -976,7 +1808,15 @@ class SyncBridgeEngine(private val appContext: Context) {
             _uiState.update { it.copy(pairError = "P2Pで検出された相手のみ接続可能です（Web版等は中継設定を有効化してください）") }
             return
         }
-        _uiState.update { it.copy(outgoingTargetName = target?.deviceName, pairError = null) }
+        val reqId = UUID.randomUUID().toString()
+        _uiState.update {
+            it.copy(
+                outgoingRequestId = reqId,
+                outgoingTargetPeer = target,
+                outgoingTargetName = target?.deviceName,
+                pairError = null
+            )
+        }
         controlWs?.send(JSONObject().apply {
             put("type", "pair:request")
             put("targetPeerId", targetPeerId)
@@ -993,7 +1833,14 @@ class SyncBridgeEngine(private val appContext: Context) {
         activeControlTransport = ActiveControlTransport.P2P_CLIENT
 
         if (!isAutoConnect) {
-            _uiState.update { it.copy(outgoingTargetName = peer.deviceName, pairError = null) }
+            _uiState.update {
+                it.copy(
+                    outgoingRequestId = "p2p-req-${peer.id}",
+                    outgoingTargetPeer = peer,
+                    outgoingTargetName = peer.deviceName,
+                    pairError = null
+                )
+            }
             appendLog(LogLevel.INFO, "p2p", "P2P直接接続を要求中: ${peer.deviceName} ($host:$port)")
         } else {
             appendLog(LogLevel.INFO, "p2p", "カップリング済み端末へP2P自動接続を試行: ${peer.deviceName} ($host:$port)")
@@ -1054,7 +1901,9 @@ class SyncBridgeEngine(private val appContext: Context) {
             if (_uiState.value.sessionId != null) {
                 clearSessionState("相手端末から切断されました")
             } else {
-                _uiState.update { it.copy(outgoingTargetName = null) }
+                _uiState.update {
+                    it.copy(outgoingRequestId = null, outgoingTargetPeer = null, outgoingTargetName = null)
+                }
             }
         }
     }
@@ -1073,20 +1922,30 @@ class SyncBridgeEngine(private val appContext: Context) {
         }
     }
 
-    fun cancelOutgoingPair() {
+    fun cancelOutgoingPair(@Suppress("UNUSED_PARAMETER") requestId: String? = null) {
         if (activeControlTransport == ActiveControlTransport.P2P_CLIENT && _uiState.value.sessionId == null) {
             p2pControlWs?.send(JSONObject().put("type", "pair:cancel-request").toString())
             p2pControlWs?.close(1000, "cancelled")
             p2pControlWs = null
             activeControlTransport = ActiveControlTransport.NONE
         } else if (_uiState.value.wsConnected) {
-            controlWs?.send(JSONObject().put("type", "pair:cancel-request").toString())
+            controlWs?.send(JSONObject().apply {
+                put("type", "pair:cancel-request")
+                _uiState.value.outgoingRequestId?.let { put("requestId", it) }
+            }.toString())
         }
-        _uiState.update { it.copy(outgoingTargetName = null, pairError = null) }
+        _uiState.update {
+            it.copy(
+                outgoingRequestId = null,
+                outgoingTargetPeer = null,
+                outgoingTargetName = null,
+                pairError = null
+            )
+        }
     }
 
-    fun respondPair(accept: Boolean) {
-        val reqId = _uiState.value.incomingRequestId ?: return
+    fun respondPairRequest(requestId: String?, accept: Boolean) {
+        val reqId = requestId?.takeIf { it.isNotEmpty() } ?: _uiState.value.incomingRequestId ?: return
         if (reqId.startsWith("p2p:")) {
             val connId = reqId.removePrefix("p2p:")
             val sender = pendingP2pRequests.remove(connId)
@@ -1146,12 +2005,14 @@ class SyncBridgeEngine(private val appContext: Context) {
                 partnerPeer = partner,
                 transportMode = PeerTransport.P2P_LAN,
                 remoteFolderName = partner.folderName ?: "",
+                outgoingRequestId = null,
+                outgoingTargetPeer = null,
                 outgoingTargetName = null,
                 pairError = null
             )
         }
         p2pNode.updateSelfState(buildSelfBeaconState())
-        appendLog(LogLevel.SUCCESS, "p2p", "P2P直接セッション確立 (4並列レーン待機): ${partner.deviceName}")
+        appendLog(LogLevel.SUCCESS, "p2p", "P2P直接セッション確立 (2並列共有レーン待機): ${partner.deviceName}")
         sendLocalTree()
         maybeTriggerAutoTransfer()
     }
@@ -1178,6 +2039,9 @@ class SyncBridgeEngine(private val appContext: Context) {
         rxPipeline?.reset("")
         laneManager.disconnect()
         SyncForegroundService.stop(appContext)
+        remoteFilesByPath.clear()
+        remoteFilesList = emptyList()
+        val rVer = remoteVersionGen.incrementAndGet()
         _uiState.update {
             it.copy(
                 sessionId = null,
@@ -1185,43 +2049,197 @@ class SyncBridgeEngine(private val appContext: Context) {
                 transportMode = null,
                 remoteFolderName = "",
                 remoteFolders = emptyList(),
+                remoteFilesVersion = rVer,
+                remotePhase = null,
+                remoteActivePaths = emptyList(),
+                localActivePaths = emptyList(),
+                outgoingRequestId = null,
+                outgoingTargetPeer = null,
                 outgoingTargetName = null,
                 isBusy = false,
+                progressPhase = "idle",
                 phase = phaseLabel
             )
         }
         p2pNode.updateSelfState(buildSelfBeaconState())
     }
 
-    fun previewDiff(scopeOverride: SyncScope? = null) {
-        scope.launch {
-            val state = _uiState.value
-            if (state.role != DeviceRole.SENDER) {
-                sendControlJson(JSONObject().apply {
-                    put("type", "sync:trigger-diff")
-                    if (scopeOverride != null) {
-                        put("scope", JSONObject().apply {
-                            put("selectedFolderPaths", JSONArray(scopeOverride.selectedFolderPaths))
-                            put("targetDestPrefix", scopeOverride.targetDestPrefix)
-                        })
-                    }
-                })
-                return@launch
+    private fun parseSyncScope(scopeJson: String?): SyncScope? {
+        if (scopeJson.isNullOrBlank()) return null
+        return try {
+            val obj = JSONObject(scopeJson)
+            val arr = obj.optJSONArray("selectedFolderPaths") ?: JSONArray()
+            val folders = List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotEmpty() }
+            val prefix = obj.optString("targetDestPrefix", "")
+            SyncScope(folders, prefix)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun analyzeDiffJson(scopeJson: String?) {
+        previewDiff(parseSyncScope(scopeJson))
+    }
+
+    fun startSyncJson(scopeJson: String?, isManual: Boolean) {
+        startSync(parseSyncScope(scopeJson), manual = isManual)
+    }
+
+    private fun requestRemoteDestHashes(paths: List<String>): Map<String, String> {
+        if (paths.isEmpty()) return emptyMap()
+        val reqId = UUID.randomUUID().toString()
+        val future = CompletableFuture<Map<String, String>>()
+        destHashesWaiters[reqId] = future
+        sendControlJson(JSONObject().apply {
+            put("type", "sync:request-dest-hashes")
+            put("requestId", reqId)
+            put("paths", JSONArray(paths))
+        })
+        return try {
+            future.get(120, TimeUnit.SECONDS)
+        } catch (_: Throwable) {
+            destHashesWaiters.remove(reqId)
+            emptyMap()
+        }
+    }
+
+    private fun resolveDiffPlanWithHashComparison(scopeOverride: SyncScope?): DiffSummary {
+        var result = DiffAndTreeEngine.computeDifferentialPlanWithAmbiguous(
+            sourceFiles = localFiles,
+            destFiles = remoteFilesByPath.values.toList(),
+            destManifest = remoteManifest,
+            options = _uiState.value.options,
+            scope = scopeOverride
+        )
+        val ambiguous = result.ambiguousPaths
+        val engine = safEngine
+        if (ambiguous.isNotEmpty() && engine != null) {
+            _uiState.update {
+                it.copy(
+                    progressPhase = "diffing",
+                    phase = "同一サイズファイルの SHA-256 照合中 (${ambiguous.size}件)..."
+                )
             }
-            if (!ensureDestIndexReady()) return@launch
-            val plan = DiffAndTreeEngine.computeDifferentialPlan(
+            emitPhaseUpdate("diffing", "SHA-256 ハッシュ照合中 (${ambiguous.size}件)...")
+
+            val destHashFuture = CompletableFuture.supplyAsync {
+                requestRemoteDestHashes(ambiguous)
+            }
+            // Overlap source SHA-256 calculation on IO pool while waiting on receiver hashes
+            val newlyComputedCache = Collections.synchronizedList(ArrayList<HashCacheEntryInput>())
+            val hashWorkers = ambiguous.size.coerceIn(1, 3)
+            val hashPool = Executors.newFixedThreadPool(hashWorkers) { r ->
+                Thread(r, "SyncBridge-PreDiffSha").apply { isDaemon = true }
+            }
+            val nextIdx = AtomicInteger(0)
+            val latch = CountDownLatch(hashWorkers)
+            for (w in 0 until hashWorkers) {
+                hashPool.execute {
+                    try {
+                        while (true) {
+                            val idx = nextIdx.getAndIncrement()
+                            if (idx >= ambiguous.size) break
+                            val rel = ambiguous[idx]
+                            val cur = localFilesByPath[rel]
+                            if (cur != null && cur.hash.isNullOrEmpty()) {
+                                try {
+                                    val (_, sha) = engine.computeSha256Direct(rel, directPool, cur.size)
+                                    localFilesByPath[rel] = cur.copy(hash = sha)
+                                    if (sha.isNotEmpty()) {
+                                        newlyComputedCache.add(
+                                            HashCacheEntryInput(
+                                                relativePath = rel,
+                                                size = cur.size,
+                                                lastModified = cur.lastModified,
+                                                sha256 = sha
+                                            )
+                                        )
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+            try {
+                latch.await()
+            } finally {
+                hashPool.shutdown()
+            }
+
+            if (newlyComputedCache.isNotEmpty()) {
+                persistHashCacheEntriesAsync(
+                    role = DeviceRole.SENDER,
+                    rootFolder = activeTreeUri?.toString(),
+                    rootFolderName = _uiState.value.folderName,
+                    entries = newlyComputedCache.toList()
+                )
+            }
+
+            val destHashes = try { destHashFuture.get() } catch (_: Throwable) { emptyMap() }
+            for ((rel, sha) in destHashes) {
+                if (sha.isNotEmpty()) {
+                    remoteFilesByPath[rel]?.let { prev ->
+                        remoteFilesByPath[rel] = prev.copy(hash = sha)
+                    }
+                }
+            }
+            localFiles = localFilesByPath.values.sortedBy { it.relativePath }
+            result = DiffAndTreeEngine.computeDifferentialPlanWithAmbiguous(
                 sourceFiles = localFiles,
                 destFiles = remoteFilesByPath.values.toList(),
                 destManifest = remoteManifest,
-                options = state.options,
+                options = _uiState.value.options,
                 scope = scopeOverride
             )
-            _uiState.update { it.copy(diffSummary = plan, phase = "差分確認完了") }
-            appendLog(
-                LogLevel.INFO,
-                "sync",
-                "差分確認: 新規${plan.newCount} / 更新${plan.updatedCount} / スキップ${plan.unchangedCount} / 削除${plan.deletedCount}"
-            )
+        }
+        return result.summary
+    }
+
+    fun previewDiff(scopeOverride: SyncScope? = null) {
+        scope.launch {
+            try {
+                val state = _uiState.value
+                if (state.role != DeviceRole.SENDER) {
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:trigger-diff")
+                        if (scopeOverride != null) {
+                            put("scope", JSONObject().apply {
+                                put("selectedFolderPaths", JSONArray(scopeOverride.selectedFolderPaths))
+                                put("targetDestPrefix", scopeOverride.targetDestPrefix)
+                            })
+                        }
+                    })
+                    return@launch
+                }
+                _uiState.update { it.copy(progressPhase = "diffing", phase = "差分解析中...") }
+                emitPhaseUpdate("diffing", "差分解析中...")
+                if (!ensureDestIndexReady()) {
+                    _uiState.update { it.copy(progressPhase = "error", phase = "インデックス取得タイムアウト") }
+                    return@launch
+                }
+                val plan = resolveDiffPlanWithHashComparison(scopeOverride)
+                _uiState.update {
+                    it.copy(
+                        diffSummary = plan,
+                        candidateFiles = plan.candidateFiles,
+                        progressPhase = "idle",
+                        phase = "差分確認完了"
+                    )
+                }
+                emitPhaseUpdate("idle", "差分確認完了")
+                appendLog(
+                    LogLevel.INFO,
+                    "sync",
+                    "差分確認: 候補${plan.candidateFiles} / 新規${plan.newCount} / 更新${plan.updatedCount} / スキップ${plan.unchangedCount} / 削除${plan.deletedCount}"
+                )
+            } catch (t: Throwable) {
+                _uiState.update { it.copy(progressPhase = "error", phase = "差分解析エラー") }
+                appendLog(LogLevel.ERROR, "sync", "差分解析エラー: ${t.message ?: t.javaClass.simpleName}")
+            }
         }
     }
 
@@ -1248,72 +2266,108 @@ class SyncBridgeEngine(private val appContext: Context) {
         if (state.isBusy) return
 
         scope.launch {
-            _uiState.update { it.copy(isBusy = true, phase = "受信先インデックス照合中...") }
-            if (!ensureDestIndexReady()) {
-                _uiState.update { it.copy(isBusy = false, phase = "照合タイムアウト") }
-                return@launch
-            }
-            val plan = DiffAndTreeEngine.computeDifferentialPlan(
-                sourceFiles = localFiles,
-                destFiles = remoteFilesByPath.values.toList(),
-                destManifest = remoteManifest,
-                options = _uiState.value.options,
-                scope = scopeOverride
-            )
-            activePlan = plan
-            _uiState.update { it.copy(diffSummary = plan) }
+            try {
+                _uiState.update {
+                    it.copy(
+                        isBusy = true,
+                        progressPhase = "diffing",
+                        phase = "受信先インデックス照合中..."
+                    )
+                }
+                emitPhaseUpdate("diffing", "受信先インデックス照合中...")
+                if (!ensureDestIndexReady()) {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            progressPhase = "error",
+                            phase = "照合タイムアウト"
+                        )
+                    }
+                    emitPhaseUpdate("error", "照合タイムアウト")
+                    return@launch
+                }
+                val plan = resolveDiffPlanWithHashComparison(scopeOverride)
+                activePlan = plan
+                _uiState.update { it.copy(diffSummary = plan, candidateFiles = plan.candidateFiles) }
 
-            val filesToCopy = plan.items
-                .filter { it.status == DiffStatus.NEW || it.status == DiffStatus.UPDATED }
-                .map { FileEntryMeta(it.relativePath, it.sourceSize, it.sourceLastModified, it.sourceHash) }
-            val deletedPaths = plan.items
-                .filter { it.status == DiffStatus.DELETED }
-                .map { it.relativePath }
+                val filesToCopy = plan.items
+                    .filter { it.status == DiffStatus.NEW || it.status == DiffStatus.UPDATED }
+                    .map { FileEntryMeta(it.relativePath, it.sourceSize, it.sourceLastModified, it.sourceHash) }
+                val deletedPaths = plan.items
+                    .filter { it.status == DiffStatus.DELETED }
+                    .map { it.relativePath }
 
-            val transferId = UUID.randomUUID().toString()
-            currentTransferId = transferId
-            transferStartedAt = System.currentTimeMillis()
-            resetTransferStats(transferStartedAt)
-            readStartLogged = false
-            ackedPaths.clear()
-            computedSourceHashes.clear()
-            appendLog(LogLevel.INFO, "sync", "差分転送開始: コピー対象 ${filesToCopy.size}件 / スキップ ${plan.unchangedCount}件")
-
-            if (deletedPaths.isNotEmpty()) {
-                sendControlJson(JSONObject().apply {
-                    put("type", "sync:delete-files")
-                    put("transferId", transferId)
-                    put("paths", JSONArray(deletedPaths))
-                })
-            }
-
-            sendControlJson(JSONObject().apply {
-                put("type", "sync:start")
-                put("transferId", transferId)
-                put("totalFilesToCopy", filesToCopy.size)
-                put("skippedFiles", plan.unchangedCount)
-                put("totalBytesToCopy", plan.bytesToTransfer)
-                put("bytesSaved", plan.bytesSaved)
-                put("totalFilesScanned", plan.totalSourceFiles)
-            })
-
-            SyncForegroundService.startOrUpdate(appContext, "並列読込 & 4レーンP2P送信中...")
-            _uiState.update {
-                it.copy(
-                    phase = "転送中 (${filesToCopy.size}件)",
-                    totalFilesToCopy = filesToCopy.size,
-                    completedFiles = 0,
-                    skippedFiles = plan.unchangedCount,
-                    failedFiles = 0,
-                    totalBytesToCopy = plan.bytesToTransfer,
-                    transferredBytes = 0L
+                val transferId = UUID.randomUUID().toString()
+                currentTransferId = transferId
+                transferStartedAt = System.currentTimeMillis()
+                resetTransferStats(transferStartedAt)
+                readStartLogged = false
+                ackedPaths.clear()
+                txMismatchFailedPaths.clear()
+                computedSourceHashes.clear()
+                for (f in filesToCopy) {
+                    if (!f.hash.isNullOrEmpty()) {
+                        computedSourceHashes[f.relativePath] = f.hash
+                    }
+                }
+                appendLog(
+                    LogLevel.INFO,
+                    "sync",
+                    "一括コピー開始: 候補 ${plan.candidateFiles}件 / 実コピー対象 ${filesToCopy.size}件 / ハッシュ一致スキップ ${plan.unchangedCount}件"
                 )
-            }
 
-            if (filesToCopy.isEmpty()) {
-                finalizeSenderTransferAfterVerify()
-            } else {
-                txPipeline?.startSending(transferId, filesToCopy)
+                if (deletedPaths.isNotEmpty()) {
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:delete-files")
+                        put("transferId", transferId)
+                        put("paths", JSONArray(deletedPaths))
+                    })
+                }
+
+                sendControlJson(JSONObject().apply {
+                    put("type", "sync:start")
+                    put("transferId", transferId)
+                    put("totalFilesToCopy", filesToCopy.size)
+                    put("candidateFiles", plan.candidateFiles)
+                    put("skippedFiles", plan.unchangedCount)
+                    put("totalBytesToCopy", plan.bytesToTransfer)
+                    put("bytesSaved", plan.bytesSaved)
+                    put("totalFilesScanned", plan.totalSourceFiles)
+                })
+
+                SyncForegroundService.startOrUpdate(appContext, "並列読込 & 2レーン共有P2P送信中...")
+                _uiState.update {
+                    it.copy(
+                        progressPhase = "transferring",
+                        phase = "転送中 (${filesToCopy.size}件)",
+                        totalFilesToCopy = filesToCopy.size,
+                        candidateFiles = plan.candidateFiles,
+                        completedFiles = 0,
+                        skippedFiles = plan.unchangedCount,
+                        failedFiles = 0,
+                        hashMismatchRetryCount = 0,
+                        totalBytesToCopy = plan.bytesToTransfer,
+                        transferredBytes = 0L
+                    )
+                }
+                emitPhaseUpdate("transferring", "送信中 (${filesToCopy.size}件)")
+
+                if (filesToCopy.isEmpty()) {
+                    finalizeSenderTransferAfterVerify()
+                } else {
+                    txPipeline?.startSending(transferId, filesToCopy)
+                }
+            } catch (t: Throwable) {
+                SyncForegroundService.stop(appContext)
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        localActivePaths = emptyList(),
+                        progressPhase = "error",
+                        phase = "転送開始エラー"
+                    )
+                }
+                appendLog(LogLevel.ERROR, "sync", "転送開始エラー: ${t.message ?: t.javaClass.simpleName}")
             }
         }
     }
@@ -1330,7 +2384,37 @@ class SyncBridgeEngine(private val appContext: Context) {
             put("reason", "ユーザー操作により同期を中止しました")
         })
         finalizeTransferStats(System.currentTimeMillis())
-        _uiState.update { it.copy(isBusy = false, phase = "中止") }
+        if (_uiState.value.role == DeviceRole.RECEIVER && receiverWrittenPaths.isNotEmpty()) {
+            val snapshotFiles = localFilesByPath.values.sortedBy { it.relativePath }
+            localFiles = snapshotFiles
+            val totalBytes = snapshotFiles.sumOf { it.size }
+            localTotalBytes.set(totalBytes)
+            val ver = localVersionGen.incrementAndGet()
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    autoSyncSuppressed = true,
+                    localActivePaths = emptyList(),
+                    scannedCount = snapshotFiles.size,
+                    scannedTotalBytes = totalBytes,
+                    localFilesVersion = ver,
+                    localFolders = DiffAndTreeEngine.buildFolderSummaries(snapshotFiles),
+                    progressPhase = "idle",
+                    phase = "中止"
+                )
+            }
+        } else {
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    autoSyncSuppressed = true,
+                    localActivePaths = emptyList(),
+                    progressPhase = "idle",
+                    phase = "中止"
+                )
+            }
+        }
+        emitPhaseUpdate("idle", "ユーザーにより中止")
         appendLog(LogLevel.WARN, "sync", "同期を中止しました")
     }
 
@@ -1355,112 +2439,178 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun finalizeSenderTransferAfterVerify() {
-        val tid = currentTransferId
-        val plan = activePlan
-        val copyItems = plan?.items?.filter {
-            it.status == DiffStatus.NEW || it.status == DiffStatus.UPDATED
-        } ?: emptyList()
+        try {
+            val tid = currentTransferId
+            val plan = activePlan
+            val copyItems = plan?.items?.filter {
+                it.status == DiffStatus.NEW || it.status == DiffStatus.UPDATED
+            } ?: emptyList()
 
-        var verifiedCount = 0
-        var failedCount = 0
-        if (copyItems.isNotEmpty()) {
-            val reqId = UUID.randomUUID().toString()
-            val itemsArr = JSONArray()
-            for (it in copyItems) {
-                itemsArr.put(JSONObject().apply {
-                    put("relativePath", it.relativePath)
-                    put("expectedSize", it.sourceSize)
-                    put("expectedHash", computedSourceHashes[it.relativePath] ?: "")
-                    put("sourceLastModified", it.sourceLastModified)
-                })
-            }
-            val verifyFuture = CompletableFuture<Pair<List<String>, Int>>()
-            verifyWaiters[reqId] = verifyFuture
-            _uiState.update { it.copy(phase = "書込後 SHA-256 並列検証中...") }
-            sendControlJson(JSONObject().apply {
-                put("type", "sync:verify-written")
-                put("transferId", tid)
-                put("requestId", reqId)
-                put("items", itemsArr)
-            })
-            try {
-                val res = verifyFuture.get(120, TimeUnit.SECONDS)
-                verifiedCount = res.first.size
-                failedCount = res.second
-            } catch (_: Throwable) {
-                verifyWaiters.remove(reqId)
-                failedCount = copyItems.size
-            }
-        }
-
-        val unchangedManifest = JSONArray()
-        if (plan != null) {
-            val now = System.currentTimeMillis()
-            for (it in plan.items) {
-                if (it.status == DiffStatus.UNCHANGED) {
-                    unchangedManifest.put(
-                        ManifestEntry(
-                            relativePath = it.relativePath,
-                            sourceSize = it.sourceSize,
-                            sourceLastModified = it.sourceLastModified,
-                            sourceHash = it.sourceHash,
-                            destSize = it.destSize ?: it.sourceSize,
-                            destLastModifiedAtBackup = it.sourceLastModified,
-                            backedUpAt = now
-                        ).toJson()
+            var verifiedCount = 0
+            var failedCount = 0
+            var failedPaths = emptyList<String>()
+            if (copyItems.isNotEmpty()) {
+                val reqId = UUID.randomUUID().toString()
+                val itemsArr = JSONArray()
+                for (it in copyItems) {
+                    itemsArr.put(JSONObject().apply {
+                        put("relativePath", it.relativePath)
+                        put("expectedSize", it.sourceSize)
+                        put("expectedHash", computedSourceHashes[it.relativePath] ?: "")
+                        put("sourceLastModified", it.sourceLastModified)
+                    })
+                }
+                val verifyFuture = CompletableFuture<Triple<List<String>, Int, List<String>>>()
+                verifyWaiters[reqId] = verifyFuture
+                _uiState.update {
+                    it.copy(
+                        progressPhase = "verifying",
+                        phase = "書込後 SHA-256 検証確認中..."
                     )
                 }
+                emitPhaseUpdate("verifying", "書込後 SHA-256 検証確認中...")
+                sendControlJson(JSONObject().apply {
+                    put("type", "sync:verify-written")
+                    put("transferId", tid)
+                    put("requestId", reqId)
+                    put("items", itemsArr)
+                })
+                try {
+                    val res = verifyFuture.get(120, TimeUnit.SECONDS)
+                    verifiedCount = res.first.size
+                    failedCount = res.second
+                    failedPaths = res.third
+                } catch (_: Throwable) {
+                    verifyWaiters.remove(reqId)
+                    failedCount = copyItems.size
+                    failedPaths = copyItems.map { it.relativePath }
+                }
             }
-        }
 
-        sendControlJson(JSONObject().apply {
-            put("type", "sync:complete")
-            put("transferId", tid)
-            put("unchangedManifestUpdates", unchangedManifest)
-        })
+            val unchangedManifest = JSONArray()
+            if (plan != null) {
+                val now = System.currentTimeMillis()
+                for (it in plan.items) {
+                    if (it.status == DiffStatus.UNCHANGED) {
+                        unchangedManifest.put(
+                            ManifestEntry(
+                                relativePath = it.relativePath,
+                                sourceSize = it.sourceSize,
+                                sourceLastModified = it.sourceLastModified,
+                                sourceHash = it.sourceHash,
+                                destSize = it.destSize ?: it.sourceSize,
+                                destLastModifiedAtBackup = it.sourceLastModified,
+                                backedUpAt = now
+                            ).toJson()
+                        )
+                    }
+                }
+            }
 
-        SyncForegroundService.stop(appContext)
-        val completedAt = System.currentTimeMillis()
-        finalizeTransferStats(completedAt)
-        val state = _uiState.value
-        val record = SyncRecord(
-            id = tid.ifEmpty { UUID.randomUUID().toString() },
-            role = DeviceRole.SENDER,
-            folderName = state.folderName,
-            peerName = state.partnerPeer?.deviceName ?: "相手端末",
-            startedAt = transferStartedAt.takeIf { it > 0L } ?: completedAt,
-            completedAt = completedAt,
-            totalFilesScanned = plan?.totalSourceFiles ?: state.scannedCount,
-            copiedFiles = verifiedCount,
-            skippedFiles = plan?.unchangedCount ?: 0,
-            deletedFiles = plan?.deletedCount ?: 0,
-            bytesTransferred = state.transferredBytes,
-            bytesSaved = plan?.bytesSaved ?: 0L,
-            status = if (failedCount == 0) "completed" else "error",
-            errorMessage = if (failedCount > 0) "${failedCount}件のSHA検証不一致" else null
-        )
-        appendSyncHistory(record)
-        _uiState.update {
-            it.copy(
-                isBusy = false,
-                completedFiles = verifiedCount,
-                failedFiles = failedCount,
-                phase = if (failedCount == 0) "完了" else "一部再コピーが必要 ($failedCount 件)",
-                copyResult = CopyResultSummary(
-                    status = if (failedCount == 0) "completed" else "partial_error",
-                    folderName = state.folderName,
-                    peerName = state.partnerPeer?.deviceName ?: "相手端末",
-                    durationMs = completedAt - record.startedAt,
-                    totalFilesScanned = record.totalFilesScanned,
-                    copiedFiles = verifiedCount,
-                    skippedFiles = record.skippedFiles,
-                    deletedFiles = record.deletedFiles,
-                    failedFiles = failedCount,
-                    verifiedFiles = verifiedCount,
-                    bytesTransferred = state.transferredBytes,
-                    bytesSaved = record.bytesSaved
-                )
+            val retryCount = txPipeline?.getHashMismatchRetryCount() ?: _uiState.value.hashMismatchRetryCount
+            val candidateCount = plan?.candidateFiles ?: plan?.totalSourceFiles ?: _uiState.value.scannedCount
+            val summaryMeta = JSONObject().apply {
+                put("totalSourceFiles", candidateCount)
+                put("candidateFiles", candidateCount)
+                put("totalSourceBytes", plan?.totalSourceBytes ?: _uiState.value.scannedTotalBytes)
+                put("newCount", plan?.newCount ?: 0)
+                put("updatedCount", plan?.updatedCount ?: 0)
+                put("unchangedCount", plan?.unchangedCount ?: 0)
+                put("transferFileCount", plan?.transferFileCount ?: copyItems.size)
+                put("bytesToTransfer", plan?.bytesToTransfer ?: _uiState.value.totalBytesToCopy)
+                put("bytesSaved", plan?.bytesSaved ?: 0L)
+                put("hashMismatchRetryCount", retryCount)
+                put("verifiedFiles", verifiedCount)
+                put("reCopiedFiles", retryCount)
+                put("verificationFailedFiles", failedCount)
+                put("reCopyRequiredPaths", JSONArray(failedPaths))
+            }
+
+            sendControlJson(JSONObject().apply {
+                put("type", "sync:complete")
+                put("transferId", tid)
+                put("unchangedManifestUpdates", unchangedManifest)
+                put("summaryMeta", summaryMeta)
+            })
+
+            SyncForegroundService.stop(appContext)
+            val completedAt = System.currentTimeMillis()
+            finalizeTransferStats(completedAt)
+            val state = _uiState.value
+            val startedAt = transferStartedAt.takeIf { it > 0L } ?: completedAt
+            val record = SyncRecord(
+                id = tid.ifEmpty { UUID.randomUUID().toString() },
+                role = DeviceRole.SENDER,
+                folderName = state.folderName,
+                peerName = state.partnerPeer?.deviceName ?: "相手端末",
+                startedAt = startedAt,
+                completedAt = completedAt,
+                totalFilesScanned = candidateCount,
+                candidateFiles = candidateCount,
+                copiedFiles = verifiedCount,
+                skippedFiles = plan?.unchangedCount ?: 0,
+                deletedFiles = plan?.deletedCount ?: 0,
+                hashMismatchRetryCount = retryCount,
+                bytesTransferred = state.transferredBytes,
+                bytesSaved = plan?.bytesSaved ?: 0L,
+                status = if (failedCount == 0) "completed" else "error",
+                errorMessage = if (failedCount > 0) "${failedCount}件のSHA検証不一致" else null
             )
+            appendSyncHistory(record)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    localActivePaths = emptyList(),
+                    candidateFiles = candidateCount,
+                    completedFiles = verifiedCount,
+                    failedFiles = failedCount,
+                    hashMismatchRetryCount = retryCount,
+                    progressPhase = if (failedCount == 0) "completed" else "error",
+                    phase = if (failedCount == 0) "完了" else "一部再コピーが必要 ($failedCount 件)",
+                    copyResult = CopyResultSummary(
+                        id = record.id,
+                        role = DeviceRole.SENDER,
+                        status = if (failedCount == 0) "completed" else "partial_error",
+                        folderName = state.folderName,
+                        peerName = state.partnerPeer?.deviceName ?: "相手端末",
+                        startedAt = startedAt,
+                        completedAt = completedAt,
+                        durationMs = (completedAt - startedAt).coerceAtLeast(0L),
+                        totalFilesScanned = candidateCount,
+                        candidateFiles = candidateCount,
+                        totalSourceBytes = plan?.totalSourceBytes ?: state.scannedTotalBytes,
+                        totalFilesToCopy = plan?.transferFileCount ?: copyItems.size,
+                        newCount = plan?.newCount ?: 0,
+                        updatedCount = plan?.updatedCount ?: 0,
+                        bytesToTransfer = plan?.bytesToTransfer ?: state.totalBytesToCopy,
+                        copiedFiles = verifiedCount,
+                        skippedFiles = record.skippedFiles,
+                        duplicateSkippedFiles = 0,
+                        deletedFiles = record.deletedFiles,
+                        failedFiles = failedCount,
+                        hashMismatchRetryCount = retryCount,
+                        bytesTransferred = state.transferredBytes,
+                        bytesSaved = record.bytesSaved,
+                        verifiedFiles = verifiedCount,
+                        reCopiedFiles = retryCount,
+                        verificationFailedFiles = failedCount,
+                        reCopyRequiredPaths = failedPaths,
+                        errorMessage = record.errorMessage
+                    )
+                )
+            }
+            emitPhaseUpdate(if (failedCount == 0) "completed" else "error", "同期完了")
+        } catch (t: Throwable) {
+            SyncForegroundService.stop(appContext)
+            _uiState.update {
+                it.copy(
+                    isBusy = false,
+                    localActivePaths = emptyList(),
+                    progressPhase = "error",
+                    phase = "完了処理エラー"
+                )
+            }
+            appendLog(LogLevel.ERROR, "sync", "完了処理エラー: ${t.message ?: t.javaClass.simpleName}")
         }
     }
 
@@ -1488,6 +2638,73 @@ class SyncBridgeEngine(private val appContext: Context) {
             "双方のスキャン完了を確認 — 「${state.folderName}」→「${partner.folderName}」で自動転送を開始します"
         )
         startSync(scopeOverride = null, manual = false)
+    }
+
+    private fun emitPhaseUpdate(phaseWire: String, detail: String?) {
+        val state = _uiState.value
+        if (state.sessionId == null) return
+        val now = System.currentTimeMillis()
+        if (phaseWire == "transferring" && now - lastPhaseBroadcastAt < 350L) return
+        lastPhaseBroadcastAt = now
+        sendControlJson(JSONObject().apply {
+            put("type", "sync:phase")
+            put("phase", phaseWire)
+            if (!detail.isNullOrEmpty()) put("detail", detail)
+            put("updatedAt", now)
+            put("activePaths", JSONArray(state.localActivePaths))
+        })
+    }
+
+    private fun emitSenderTelemetry(force: Boolean) {
+        val state = _uiState.value
+        if (state.sessionId == null || state.role != DeviceRole.SENDER) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastTelemetrySentAt < 350L) return
+        lastTelemetrySentAt = now
+
+        val snaps = laneManager.getSnapshots()
+        val laneArr = JSONArray()
+        var transportQueued = 0L
+        var laneBpsSum = 0L
+        var activeConns = 0
+        for (i in 0 until DataLaneManager.LANE_COUNT) {
+            val l = snaps.find { it.laneIndex == i }
+            val open = l?.open == true
+            val q = l?.queueBytes ?: 0L
+            val cap = l?.capacityBytes ?: DataLaneManager.HIGH_WATER_PER_LANE
+            val bps = if (state.writePaused) 0L else (l?.bytesPerSec ?: 0L)
+            if (open) activeConns++
+            transportQueued += q
+            laneBpsSum += bps
+            laneArr.put(JSONObject().apply {
+                put("lane", i)
+                put("open", open)
+                put("queuedBytes", q)
+                put("bufferedAmount", 0L)
+                put("capacityBytes", cap)
+                put("bytesPerSec", bps)
+                put("totalSentBytes", l?.totalSentBytes ?: 0L)
+                put("congested", l?.congested == true)
+            })
+        }
+
+        val metricsObj = JSONObject().apply {
+            put("transportMode", if (state.transportMode == PeerTransport.RELAY) "ws" else "p2p")
+            put("activeConnections", activeConns.coerceAtLeast(1))
+            put("targetConnections", DataLaneManager.LANE_COUNT)
+            put("readBufferCapacityBytes", SenderReadPipeline.MAX_QUEUED_READ_BYTES)
+            put("readBufferUsedBytes", state.readQueueBytes)
+            put("readBytesPerSec", state.readSpeedBps)
+            put("transportBufferCapacityBytes", DataLaneManager.LANE_COUNT * DataLaneManager.HIGH_WATER_PER_LANE)
+            put("transportBufferUsedBytes", transportQueued)
+            put("transportBytesPerSec", if (state.writePaused) 0L else if (laneBpsSum > 0L) laneBpsSum else state.speedBps)
+            put("lanes", laneArr)
+        }
+        sendControlJson(JSONObject().apply {
+            put("type", "sync:telemetry")
+            put("transferId", currentTransferId)
+            put("metrics", metricsObj)
+        })
     }
 
     private fun handleControlJson(raw: String, fromP2p: Boolean, p2pConnId: String?) {
@@ -1603,7 +2820,14 @@ class SyncBridgeEngine(private val appContext: Context) {
                     p2pControlWs = null
                     activeControlTransport = ActiveControlTransport.NONE
                 }
-                _uiState.update { it.copy(outgoingTargetName = null, pairError = reason) }
+                _uiState.update {
+                    it.copy(
+                        outgoingRequestId = null,
+                        outgoingTargetPeer = null,
+                        outgoingTargetName = null,
+                        pairError = reason
+                    )
+                }
                 appendLog(LogLevel.WARN, "ws", reason)
             }
 
@@ -1611,8 +2835,15 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val target = obj.optJSONObject("targetPeer")?.let {
                     PeerInfo.fromJson(it, if (fromP2p) PeerTransport.P2P_LAN else PeerTransport.RELAY)
                 }
+                val reqId = obj.optString("requestId", "").takeIf { it.isNotEmpty() }
                 if (target != null) {
-                    _uiState.update { it.copy(outgoingTargetName = target.deviceName) }
+                    _uiState.update {
+                        it.copy(
+                            outgoingRequestId = reqId ?: it.outgoingRequestId ?: UUID.randomUUID().toString(),
+                            outgoingTargetPeer = target,
+                            outgoingTargetName = target.deviceName
+                        )
+                    }
                 }
             }
 
@@ -1669,6 +2900,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                         transportMode = transport,
                         role = selfPeer?.role ?: it.role,
                         remoteFolderName = partner?.folderName ?: "",
+                        outgoingRequestId = null,
+                        outgoingTargetPeer = null,
                         outgoingTargetName = null,
                         pairError = null
                     )
@@ -1686,7 +2919,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                     appendLog(
                         LogLevel.SUCCESS,
                         if (fromP2p) "p2p" else "ws",
-                        "ペアリング確立 [${transport.labelJa}] (4並列レーン起動): ${partner?.deviceName ?: ""}"
+                        "ペアリング確立 [${transport.labelJa}] (2並列共有レーン起動): ${partner?.deviceName ?: ""}"
                     )
                     sendLocalTree()
                 }
@@ -1733,6 +2966,22 @@ class SyncBridgeEngine(private val appContext: Context) {
                 clearSessionState("切断")
             }
 
+            "sync:phase" -> {
+                val phaseInfo = PeerPhaseInfo.fromJson(obj)
+                _uiState.update {
+                    it.copy(
+                        remotePhase = phaseInfo,
+                        remoteActivePaths = if (phaseInfo.activePaths.isNotEmpty()) phaseInfo.activePaths else it.remoteActivePaths
+                    )
+                }
+            }
+
+            "sync:active-paths" -> {
+                val arr = obj.optJSONArray("activePaths") ?: JSONArray()
+                val list = List(arr.length()) { idx -> arr.optString(idx) }.filter { it.isNotEmpty() }
+                _uiState.update { it.copy(remoteActivePaths = list) }
+            }
+
             "sync:scan-complete" -> {
                 val fName = obj.optString("folderName", "")
                 val fCount = obj.optInt("fileCount", 0)
@@ -1760,9 +3009,13 @@ class SyncBridgeEngine(private val appContext: Context) {
                     val o = arr.getJSONObject(i)
                     list.add(FileEntryMeta(o.optString("relativePath"), o.optLong("size"), o.optLong("lastModified")))
                 }
+                list.sortBy { it.relativePath }
+                remoteFilesList = list
+                val rVer = remoteVersionGen.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         remoteFolderName = fName,
+                        remoteFilesVersion = rVer,
                         remoteFolders = DiffAndTreeEngine.buildFolderSummaries(list)
                     )
                 }
@@ -1807,7 +3060,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                     val meta = FileEntryMeta(
                         relativePath = f.optString("relativePath"),
                         size = f.optLong("size"),
-                        lastModified = f.optLong("lastModified")
+                        lastModified = f.optLong("lastModified"),
+                        hash = f.optString("hash", "").takeIf { it.isNotEmpty() }
                     )
                     remoteFilesByPath[meta.relativePath] = meta
                 }
@@ -1815,7 +3069,87 @@ class SyncBridgeEngine(private val appContext: Context) {
 
             "sync:dest-index-end" -> {
                 val reqId = obj.optString("requestId")
+                val list = remoteFilesByPath.values.sortedBy { it.relativePath }
+                remoteFilesList = list
+                val rVer = remoteVersionGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        remoteFilesVersion = rVer,
+                        remoteFolders = DiffAndTreeEngine.buildFolderSummaries(list)
+                    )
+                }
                 destIndexWaiters.remove(reqId)?.complete(Unit)
+            }
+
+            "sync:request-dest-hashes" -> {
+                if (_uiState.value.role != DeviceRole.RECEIVER) return
+                val reqId = obj.optString("requestId")
+                val arr = obj.optJSONArray("paths") ?: JSONArray()
+                val engine = safEngine
+                scope.launch {
+                    val hashes = JSONObject()
+                    val newlyHashed = ArrayList<HashCacheEntryInput>()
+                    if (engine != null) {
+                        for (i in 0 until arr.length()) {
+                            val rel = arr.optString(i)
+                            if (rel.isEmpty()) continue
+                            try {
+                                val existingMeta = localFilesByPath[rel]
+                                val cached = existingMeta?.hash
+                                val sha = if (!cached.isNullOrEmpty()) {
+                                    cached
+                                } else {
+                                    val (sz, hex) = engine.computeSha256Direct(rel, directPool, existingMeta?.size ?: 256L * 1024L)
+                                    val mtime = existingMeta?.lastModified ?: engine.getFileLastModified(rel)
+                                    if (existingMeta != null) {
+                                        localFilesByPath[rel] = existingMeta.copy(hash = hex)
+                                    }
+                                    if (hex.isNotEmpty()) {
+                                        newlyHashed.add(
+                                            HashCacheEntryInput(
+                                                relativePath = rel,
+                                                size = existingMeta?.size ?: sz,
+                                                lastModified = mtime,
+                                                sha256 = hex
+                                            )
+                                        )
+                                    }
+                                    hex
+                                }
+                                if (sha.isNotEmpty()) hashes.put(rel, sha)
+                            } catch (_: Throwable) {
+                            }
+                        }
+                    }
+                    if (newlyHashed.isNotEmpty()) {
+                        persistHashCacheEntriesAsync(
+                            role = DeviceRole.RECEIVER,
+                            rootFolder = activeTreeUri?.toString(),
+                            rootFolderName = _uiState.value.folderName,
+                            entries = newlyHashed
+                        )
+                    }
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:dest-hashes")
+                        put("requestId", reqId)
+                        put("hashes", hashes)
+                    })
+                }
+            }
+
+            "sync:dest-hashes" -> {
+                val reqId = obj.optString("requestId")
+                val hashesObj = obj.optJSONObject("hashes")
+                val map = HashMap<String, String>()
+                if (hashesObj != null) {
+                    val keys = hashesObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = hashesObj.optString(k, "")
+                        if (v.isNotEmpty()) map[k] = v
+                    }
+                }
+                destHashesWaiters.remove(reqId)?.complete(map)
             }
 
             "sync:start" -> {
@@ -1824,22 +3158,29 @@ class SyncBridgeEngine(private val appContext: Context) {
                 currentTransferId = tid
                 transferStartedAt = System.currentTimeMillis()
                 resetTransferStats(transferStartedAt)
+                remoteLaneSnapshots = emptyList()
                 writeStartLogged = false
                 pendingWritten.clear()
+                receiverWrittenPaths.clear()
+                receiverHashMismatchRetryCount.set(0)
                 rxPipeline?.startTransfer(tid)
                 SyncForegroundService.startOrUpdate(appContext, "ダイレクト書込パイプライン稼働中")
                 val totalToCopy = obj.optInt("totalFilesToCopy", 0)
+                val candidateCnt = if (obj.has("candidateFiles")) obj.optInt("candidateFiles", 0) else obj.optInt("totalFilesScanned", 0)
                 val skipped = obj.optInt("skippedFiles", 0)
                 val totalBytes = obj.optLong("totalBytesToCopy", 0L)
-                appendLog(LogLevel.INFO, "sync", "受信先で転送受信を開始しました: コピー予定 ${totalToCopy}件 / スキップ ${skipped}件")
+                appendLog(LogLevel.INFO, "sync", "受信先で転送受信を開始しました: 候補 ${candidateCnt}件 / 実コピー予定 ${totalToCopy}件 / スキップ ${skipped}件")
                 _uiState.update {
                     it.copy(
                         isBusy = true,
+                        progressPhase = "transferring",
                         phase = "受信中",
                         totalFilesToCopy = totalToCopy,
+                        candidateFiles = candidateCnt,
                         completedFiles = 0,
                         skippedFiles = skipped,
                         failedFiles = 0,
+                        hashMismatchRetryCount = 0,
                         totalBytesToCopy = totalBytes,
                         transferredBytes = 0L
                     )
@@ -1849,25 +3190,64 @@ class SyncBridgeEngine(private val appContext: Context) {
             "sync:flow-control" -> {
                 txPipeline?.setRemotePaused(obj.optBoolean("paused", false))
                 val remoteWriteBps = if (obj.has("writeBytesPerSec")) obj.optLong("writeBytesPerSec", 0L) else null
+                val remoteWriteUsed = if (obj.has("usedBytes")) obj.optLong("usedBytes", 0L) else null
+                val remoteWriteCap = if (obj.has("capacityBytes")) obj.optLong("capacityBytes", 0L) else null
                 _uiState.update {
                     it.copy(
                         writePaused = obj.optBoolean("paused", false),
-                        writeSpeedBps = remoteWriteBps ?: it.writeSpeedBps
+                        writeSpeedBps = remoteWriteBps ?: it.writeSpeedBps,
+                        bufferUsedBytes = remoteWriteUsed ?: it.bufferUsedBytes,
+                        bufferCapacityBytes = remoteWriteCap?.takeIf { c -> c > 0L } ?: it.bufferCapacityBytes
+                    )
+                }
+            }
+
+            "sync:telemetry" -> {
+                if (_uiState.value.role != DeviceRole.RECEIVER) return
+                val m = obj.optJSONObject("metrics") ?: return
+                val readQ = if (m.has("readBufferUsedBytes")) m.optLong("readBufferUsedBytes", 0L) else null
+                val readBps = if (m.has("readBytesPerSec")) m.optLong("readBytesPerSec", 0L) else null
+                val txBps = if (m.has("transportBytesPerSec")) m.optLong("transportBytesPerSec", 0L) else null
+                val lanesJson = m.optJSONArray("lanes")
+                if (lanesJson != null) {
+                    val parsed = ArrayList<LaneStatusSnapshot>(lanesJson.length())
+                    for (i in 0 until lanesJson.length()) {
+                        val item = lanesJson.optJSONObject(i) ?: continue
+                        parsed.add(
+                            LaneStatusSnapshot(
+                                laneIndex = item.optInt("lane", i),
+                                open = item.optBoolean("open", false),
+                                queueBytes = item.optLong("queuedBytes", 0L) + item.optLong("bufferedAmount", 0L),
+                                totalSentBytes = item.optLong("totalSentBytes", 0L),
+                                congested = item.optBoolean("congested", false),
+                                bytesPerSec = item.optLong("bytesPerSec", 0L),
+                                capacityBytes = item.optLong("capacityBytes", DataLaneManager.HIGH_WATER_PER_LANE)
+                            )
+                        )
+                    }
+                    remoteLaneSnapshots = parsed
+                }
+                _uiState.update {
+                    it.copy(
+                        readQueueBytes = readQ ?: it.readQueueBytes,
+                        readSpeedBps = readBps ?: it.readSpeedBps,
+                        speedBps = txBps ?: it.speedBps
                     )
                 }
             }
 
             "file:ack" -> {
-                ackedPaths.add(obj.optString("relativePath"))
-                _uiState.update { it.copy(completedFiles = ackedPaths.size) }
+                val rel = obj.optString("relativePath")
+                val status = obj.optString("status", "written")
+                handleSenderAckItem(rel, status)
             }
 
             "file:ack-batch" -> {
-                val items = obj.optJSONArray("items") ?: return
+                val items = obj.optJSONArray("acks") ?: obj.optJSONArray("items") ?: return
                 for (i in 0 until items.length()) {
-                    ackedPaths.add(items.getJSONObject(i).optString("relativePath"))
+                    val item = items.getJSONObject(i)
+                    handleSenderAckItem(item.optString("relativePath"), item.optString("status", "written"))
                 }
-                _uiState.update { it.copy(completedFiles = ackedPaths.size) }
             }
 
             "sync:delete-files" -> {
@@ -1875,19 +3255,40 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val arr = obj.optJSONArray("paths") ?: return
                 val engine = safEngine ?: return
                 scope.launch {
-                    var deleted = 0
-                    for (i in 0 until arr.length()) {
-                        val rel = arr.optString(i)
-                        if (rel.isNotEmpty() && engine.deleteRelativeFile(rel)) {
-                            localFilesByPath.remove(rel)
-                            destManifest.remove(rel)
-                            deleted++
+                    try {
+                        var deleted = 0
+                        val deletedPaths = ArrayList<String>()
+                        for (i in 0 until arr.length()) {
+                            val rel = arr.optString(i)
+                            if (rel.isNotEmpty() && engine.deleteRelativeFile(rel)) {
+                                localFilesByPath.remove(rel)
+                                destManifest.remove(rel)
+                                deletedPaths.add(rel)
+                                deleted++
+                            }
                         }
+                        if (deleted > 0) {
+                            deleteHashCacheEntriesAsync(DeviceRole.RECEIVER, activeTreeUri?.toString(), deletedPaths)
+                            val nextList = localFilesByPath.values.sortedBy { it.relativePath }
+                            localFiles = nextList
+                            val nextTotal = nextList.sumOf { f -> f.size }
+                            localTotalBytes.set(nextTotal)
+                            val ver = localVersionGen.incrementAndGet()
+                            _uiState.update {
+                                it.copy(
+                                    scannedCount = nextList.size,
+                                    scannedTotalBytes = nextTotal,
+                                    localFilesVersion = ver
+                                )
+                            }
+                        }
+                        sendControlJson(JSONObject().apply {
+                            put("type", "sync:delete-ack")
+                            put("deletedCount", deleted)
+                        })
+                    } catch (t: Throwable) {
+                        appendLog(LogLevel.WARN, "sync", "受信先ファイル削除エラー: ${t.message ?: t.javaClass.simpleName}")
                     }
-                    sendControlJson(JSONObject().apply {
-                        put("type", "sync:delete-ack")
-                        put("deletedCount", deleted)
-                    })
                 }
             }
 
@@ -1903,11 +3304,14 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val verified = obj.optJSONArray("verifiedPaths") ?: JSONArray()
                 val failed = obj.optJSONArray("failedItems") ?: JSONArray()
                 val paths = List(verified.length()) { i -> verified.optString(i) }
-                verifyWaiters.remove(reqId)?.complete(paths to failed.length())
+                val failPaths = List(failed.length()) { i -> failed.optJSONObject(i)?.optString("relativePath") ?: "" }
+                    .filter { it.isNotEmpty() }
+                verifyWaiters.remove(reqId)?.complete(Triple(paths, failed.length(), failPaths))
             }
 
             "sync:complete" -> {
                 if (_uiState.value.role != DeviceRole.RECEIVER) return
+                rxPipeline?.awaitHotVerifications()
                 val engine = safEngine
                 for ((k, v) in pendingWritten) destManifest[k] = v
                 pendingWritten.clear()
@@ -1931,45 +3335,90 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val completedAt = System.currentTimeMillis()
                 finalizeTransferStats(completedAt)
                 val state = _uiState.value
+                val startedAt = transferStartedAt.takeIf { it > 0L } ?: completedAt
+                val summaryMeta = obj.optJSONObject("summaryMeta")
+                val candidateCnt = summaryMeta?.optInt("candidateFiles", state.candidateFiles)
+                    ?: state.candidateFiles.takeIf { it > 0 }
+                    ?: state.scannedCount
+                val retryCnt = maxOf(
+                    receiverHashMismatchRetryCount.get(),
+                    summaryMeta?.optInt("hashMismatchRetryCount", 0) ?: 0
+                )
+                val copiedCnt = receiverWrittenPaths.size.coerceAtLeast(state.completedFiles)
+                val skippedCnt = summaryMeta?.optInt("unchangedCount", state.skippedFiles) ?: state.skippedFiles
+                val failedCnt = summaryMeta?.optInt("verificationFailedFiles", state.failedFiles) ?: state.failedFiles
                 val record = SyncRecord(
                     id = currentTransferId.ifEmpty { UUID.randomUUID().toString() },
                     role = DeviceRole.RECEIVER,
                     folderName = state.folderName,
                     peerName = state.partnerPeer?.deviceName ?: "送信元",
-                    startedAt = transferStartedAt.takeIf { it > 0L } ?: completedAt,
+                    startedAt = startedAt,
                     completedAt = completedAt,
-                    totalFilesScanned = state.scannedCount,
-                    copiedFiles = state.completedFiles,
-                    skippedFiles = state.skippedFiles,
+                    totalFilesScanned = candidateCnt,
+                    candidateFiles = candidateCnt,
+                    copiedFiles = copiedCnt,
+                    skippedFiles = skippedCnt,
                     deletedFiles = 0,
+                    hashMismatchRetryCount = retryCnt,
                     bytesTransferred = state.transferredBytes,
-                    bytesSaved = 0L,
-                    status = "completed"
+                    bytesSaved = summaryMeta?.optLong("bytesSaved", 0L) ?: 0L,
+                    status = if (failedCnt == 0) "completed" else "error"
                 )
                 appendSyncHistory(record)
-                val snapshotFiles = localFilesByPath.values.toList()
+                val snapshotFiles = localFilesByPath.values.sortedBy { it.relativePath }
+                localFiles = snapshotFiles
+                val finalTotalBytes = snapshotFiles.sumOf { f -> f.size }
+                localTotalBytes.set(finalTotalBytes)
+                val ver = localVersionGen.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         isBusy = false,
+                        localActivePaths = emptyList(),
+                        candidateFiles = candidateCnt,
+                        completedFiles = copiedCnt,
+                        skippedFiles = skippedCnt,
+                        hashMismatchRetryCount = retryCnt,
+                        scannedCount = snapshotFiles.size,
+                        scannedTotalBytes = finalTotalBytes,
+                        localFilesVersion = ver,
+                        progressPhase = if (failedCnt == 0) "completed" else "error",
                         phase = "完了",
                         localFolders = DiffAndTreeEngine.buildFolderSummaries(snapshotFiles),
                         copyResult = CopyResultSummary(
-                            status = "completed",
+                            id = record.id,
+                            role = DeviceRole.RECEIVER,
+                            status = if (failedCnt == 0) "completed" else "partial_error",
                             folderName = state.folderName,
                             peerName = state.partnerPeer?.deviceName ?: "送信元",
-                            durationMs = completedAt - record.startedAt,
-                            totalFilesScanned = state.scannedCount,
-                            copiedFiles = state.completedFiles,
-                            skippedFiles = state.skippedFiles,
+                            startedAt = startedAt,
+                            completedAt = completedAt,
+                            durationMs = (completedAt - startedAt).coerceAtLeast(0L),
+                            totalFilesScanned = candidateCnt,
+                            candidateFiles = candidateCnt,
+                            totalSourceBytes = summaryMeta?.optLong("totalSourceBytes", state.scannedTotalBytes) ?: state.scannedTotalBytes,
+                            totalFilesToCopy = summaryMeta?.optInt("transferFileCount", state.totalFilesToCopy) ?: state.totalFilesToCopy,
+                            newCount = summaryMeta?.optInt("newCount", copiedCnt) ?: copiedCnt,
+                            updatedCount = summaryMeta?.optInt("updatedCount", 0) ?: 0,
+                            bytesToTransfer = summaryMeta?.optLong("bytesToTransfer", state.totalBytesToCopy) ?: state.totalBytesToCopy,
+                            copiedFiles = copiedCnt,
+                            skippedFiles = skippedCnt,
+                            duplicateSkippedFiles = 0,
                             deletedFiles = 0,
-                            failedFiles = state.failedFiles,
-                            verifiedFiles = state.completedFiles,
+                            failedFiles = failedCnt,
+                            hashMismatchRetryCount = retryCnt,
                             bytesTransferred = state.transferredBytes,
-                            bytesSaved = 0L
+                            bytesSaved = summaryMeta?.optLong("bytesSaved", 0L) ?: 0L,
+                            verifiedFiles = copiedCnt,
+                            reCopiedFiles = retryCnt,
+                            verificationFailedFiles = failedCnt
                         )
                     )
                 }
-                appendLog(LogLevel.SUCCESS, "sync", "受信・マニフェスト保存が完了しました")
+                appendLog(
+                    LogLevel.SUCCESS,
+                    "sync",
+                    "受信・マニフェスト保存完了 (候補 ${candidateCnt}件 / 実コピー ${copiedCnt}件 / スキップ ${skippedCnt}件 / SHA再送 ${retryCnt}件)"
+                )
             }
 
             "sync:cancel" -> {
@@ -1977,7 +3426,87 @@ class SyncBridgeEngine(private val appContext: Context) {
                 rxPipeline?.reset("")
                 SyncForegroundService.stop(appContext)
                 finalizeTransferStats(System.currentTimeMillis())
-                _uiState.update { it.copy(isBusy = false, phase = "キャンセル") }
+                if (_uiState.value.role == DeviceRole.RECEIVER && receiverWrittenPaths.isNotEmpty()) {
+                    val snapshotFiles = localFilesByPath.values.sortedBy { it.relativePath }
+                    localFiles = snapshotFiles
+                    val totalBytes = snapshotFiles.sumOf { f -> f.size }
+                    localTotalBytes.set(totalBytes)
+                    val ver = localVersionGen.incrementAndGet()
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            localActivePaths = emptyList(),
+                            scannedCount = snapshotFiles.size,
+                            scannedTotalBytes = totalBytes,
+                            localFilesVersion = ver,
+                            localFolders = DiffAndTreeEngine.buildFolderSummaries(snapshotFiles),
+                            progressPhase = "idle",
+                            phase = "キャンセル"
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isBusy = false,
+                            localActivePaths = emptyList(),
+                            progressPhase = "idle",
+                            phase = "キャンセル"
+                        )
+                    }
+                }
+                appendLog(LogLevel.WARN, "sync", "相手端末から転送がキャンセルされました")
+            }
+        }
+    }
+
+    private fun handleSenderAckItem(relPath: String, status: String) {
+        if (relPath.isEmpty()) return
+        when (status) {
+            "hash_mismatch" -> {
+                ackedPaths.remove(relPath)
+                computedSourceHashes.remove(relPath)
+                deleteHashCacheEntriesAsync(DeviceRole.SENDER, activeTreeUri?.toString(), listOf(relPath))
+                val retried = txPipeline?.retryHashMismatch(relPath) == true
+                if (!retried) {
+                    txMismatchFailedPaths.add(relPath)
+                }
+                val retryTotal = txPipeline?.getHashMismatchRetryCount()
+                    ?: (_uiState.value.hashMismatchRetryCount + if (retried) 1 else 0)
+                _uiState.update {
+                    it.copy(
+                        completedFiles = ackedPaths.size,
+                        failedFiles = txMismatchFailedPaths.size,
+                        hashMismatchRetryCount = retryTotal
+                    )
+                }
+                appendLog(
+                    LogLevel.WARN,
+                    "sync",
+                    if (retried) "受信先SHA不一致のため未送信状態へ戻し再送信します: $relPath"
+                    else "SHA不一致再送信の上限に達しました: $relPath"
+                )
+            }
+            "error" -> {
+                ackedPaths.remove(relPath)
+                txPipeline?.markFileFailed(relPath)
+                txMismatchFailedPaths.add(relPath)
+                _uiState.update {
+                    it.copy(
+                        completedFiles = ackedPaths.size,
+                        failedFiles = txMismatchFailedPaths.size
+                    )
+                }
+            }
+            else -> {
+                ackedPaths.add(relPath)
+                txMismatchFailedPaths.remove(relPath)
+                txPipeline?.markFileAcked(relPath)
+                _uiState.update {
+                    it.copy(
+                        completedFiles = ackedPaths.size,
+                        failedFiles = txMismatchFailedPaths.size
+                    )
+                }
             }
         }
     }
@@ -1985,7 +3514,7 @@ class SyncBridgeEngine(private val appContext: Context) {
     private fun sendLocalTree() {
         val state = _uiState.value
         if (state.sessionId == null || state.folderName.isEmpty()) return
-        val files = localFilesByPath.values.take(3000)
+        val files = localFiles.take(8000)
         val arr = JSONArray()
         for (f in files) {
             arr.put(JSONObject().apply {
@@ -2022,6 +3551,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                     put("relativePath", f.relativePath)
                     put("size", f.size)
                     put("lastModified", f.lastModified)
+                    if (!f.hash.isNullOrEmpty()) put("hash", f.hash)
                 })
             }
             sendControlJson(JSONObject().apply {
@@ -2037,25 +3567,33 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     /**
-     * Multi-threaded parallel post-write SHA-256 verification across up to 4 CPU workers
-     * using Direct ByteBuffers from DirectBufferPool.
+     * Final post-write SHA-256 verification reusing hot-cache verification results from
+     * ReceiverWritePipeline (SyncBridge-ShaRx) where already verified, and deleting any mismatched file.
      */
     private fun performPostWriteShaVerification(transferId: String, requestId: String, items: JSONArray) {
         val engine = safEngine ?: return
-        _uiState.update { it.copy(phase = "書込後 SHA-256 並列検証中...") }
+        _uiState.update {
+            it.copy(
+                progressPhase = "verifying",
+                phase = "書込後 SHA-256 検証確認中..."
+            )
+        }
+        rxPipeline?.awaitHotVerifications()
         val total = items.length()
         val verifiedList = Collections.synchronizedList(ArrayList<String>(total))
         val failedList = Collections.synchronizedList(ArrayList<JSONObject>())
+        val verifiedCacheUpdates = Collections.synchronizedList(ArrayList<HashCacheEntryInput>())
+        val failedCacheDeletes = Collections.synchronizedList(ArrayList<String>())
 
         if (total > 0) {
             val tasks = ArrayList<JSONObject>(total)
             for (i in 0 until total) tasks.add(items.getJSONObject(i))
 
-            val workers = total.coerceIn(1, 4)
+            val workers = total.coerceIn(1, 2)
             val pool = Executors.newFixedThreadPool(workers) { r ->
                 Thread(r, "SyncBridge-ShaVerify").apply { isDaemon = true }
             }
-            val nextIdx = java.util.concurrent.atomic.AtomicInteger(0)
+            val nextIdx = AtomicInteger(0)
             val latch = CountDownLatch(workers)
 
             for (w in 0 until workers) {
@@ -2069,17 +3607,43 @@ class SyncBridgeEngine(private val appContext: Context) {
                             val expectedSize = it.optLong("expectedSize", 0L)
                             val expectedHash = it.optString("expectedHash", "")
                             try {
-                                val (actualSize, actualHash) = engine.computeSha256Direct(relPath, directPool)
+                                val cached = rxPipeline?.consumeVerifiedHash(relPath)
+                                    ?: localFilesByPath[relPath]
+                                        ?.takeIf { !it.hash.isNullOrEmpty() && it.size == expectedSize }
+                                        ?.let { it.size to it.hash!! }
+                                val (actualSize, actualHash) = if (cached != null) {
+                                    cached
+                                } else {
+                                    engine.computeSha256Direct(relPath, directPool, expectedSize)
+                                }
                                 if (actualSize == expectedSize && (expectedHash.isEmpty() || expectedHash == actualHash)) {
                                     verifiedList.add(relPath)
-                                    pendingWritten[relPath]?.let { pending ->
+                                    val pending = pendingWritten[relPath]
+                                    if (pending != null) {
                                         destManifest[relPath] = pending.copy(sourceHash = actualHash)
                                     }
                                     pendingWritten.remove(relPath)
+                                    val mtime = localFilesByPath[relPath]?.lastModified
+                                        ?: pending?.destLastModifiedAtBackup
+                                        ?: engine.getFileLastModified(relPath)
+                                    localFilesByPath[relPath] = FileEntryMeta(relPath, actualSize, mtime, actualHash)
+                                    if (actualHash.isNotEmpty()) {
+                                        verifiedCacheUpdates.add(
+                                            HashCacheEntryInput(
+                                                relativePath = relPath,
+                                                size = actualSize,
+                                                lastModified = mtime,
+                                                sha256 = actualHash
+                                            )
+                                        )
+                                    }
                                 } else {
+                                    engine.deleteRelativeFile(relPath)
                                     destManifest.remove(relPath)
                                     pendingWritten.remove(relPath)
                                     localFilesByPath.remove(relPath)
+                                    receiverWrittenPaths.remove(relPath)
+                                    failedCacheDeletes.add(relPath)
                                     failedList.add(JSONObject().apply {
                                         put("relativePath", relPath)
                                         put("reason", "SHA-256 またはサイズ不一致")
@@ -2088,7 +3652,11 @@ class SyncBridgeEngine(private val appContext: Context) {
                                     })
                                 }
                             } catch (t: Throwable) {
+                                try { engine.deleteRelativeFile(relPath) } catch (_: Throwable) {}
                                 destManifest.remove(relPath)
+                                localFilesByPath.remove(relPath)
+                                receiverWrittenPaths.remove(relPath)
+                                failedCacheDeletes.add(relPath)
                                 failedList.add(JSONObject().apply {
                                     put("relativePath", relPath)
                                     put("reason", t.message ?: "検証失敗")
@@ -2096,6 +3664,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                                 })
                             }
                         }
+                    } catch (_: Throwable) {
                     } finally {
                         latch.countDown()
                     }
@@ -2106,6 +3675,22 @@ class SyncBridgeEngine(private val appContext: Context) {
             } finally {
                 pool.shutdown()
             }
+        }
+
+        if (verifiedCacheUpdates.isNotEmpty()) {
+            persistHashCacheEntriesAsync(
+                role = DeviceRole.RECEIVER,
+                rootFolder = activeTreeUri?.toString(),
+                rootFolderName = _uiState.value.folderName,
+                entries = verifiedCacheUpdates.toList()
+            )
+        }
+        if (failedCacheDeletes.isNotEmpty()) {
+            deleteHashCacheEntriesAsync(
+                role = DeviceRole.RECEIVER,
+                rootFolder = activeTreeUri?.toString(),
+                relativePaths = failedCacheDeletes.toList()
+            )
         }
 
         val verified = JSONArray()
@@ -2163,27 +3748,370 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun sendControlJson(obj: JSONObject) {
-        when (activeControlTransport) {
-            ActiveControlTransport.P2P_CLIENT -> p2pControlWs?.send(obj.toString())
-            ActiveControlTransport.P2P_HOST -> p2pNode.sendHostControlJson(activeP2pHostConnId, obj)
-            ActiveControlTransport.RELAY -> {
-                if (_uiState.value.relayEnabled) controlWs?.send(obj.toString())
+        try {
+            when (activeControlTransport) {
+                ActiveControlTransport.P2P_CLIENT -> p2pControlWs?.send(obj.toString())
+                ActiveControlTransport.P2P_HOST -> p2pNode.sendHostControlJson(activeP2pHostConnId, obj)
+                ActiveControlTransport.RELAY -> {
+                    if (_uiState.value.relayEnabled) controlWs?.send(obj.toString())
+                }
+                ActiveControlTransport.NONE -> {
+                    if (_uiState.value.relayEnabled) controlWs?.send(obj.toString())
+                }
             }
-            ActiveControlTransport.NONE -> {
-                if (_uiState.value.relayEnabled) controlWs?.send(obj.toString())
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun getLocalFilesSliceJson(offset: Int, limit: Int): String {
+        val snapshot = localFiles
+        if (offset < 0 || offset >= snapshot.size || limit <= 0) return "[]"
+        val end = (offset + limit).coerceAtMost(snapshot.size)
+        val arr = JSONArray()
+        for (i in offset until end) {
+            arr.put(snapshot[i].toWebJson())
+        }
+        return arr.toString()
+    }
+
+    fun getRemoteFilesSliceJson(offset: Int, limit: Int): String {
+        val snapshot = remoteFilesList
+        if (offset < 0 || offset >= snapshot.size || limit <= 0) return "[]"
+        val end = (offset + limit).coerceAtMost(snapshot.size)
+        val arr = JSONArray()
+        for (i in offset until end) {
+            arr.put(snapshot[i].toWebJson())
+        }
+        return arr.toString()
+    }
+
+    fun toWebStateSnapshotJson(state: SyncUiState = _uiState.value): String {
+        val persistedUris = getPersistedTreeUriSet(state.role, refresh = false)
+        val lanes = if (state.role == DeviceRole.RECEIVER && remoteLaneSnapshots.isNotEmpty()) {
+            remoteLaneSnapshots
+        } else {
+            state.laneSnapshots
+        }
+        val activeLaneCount = lanes.count { it.open }.let { if (it > 0) it else laneManager.openLaneCount() }
+        val transportQueued = lanes.sumOf { it.queueBytes }
+        val totalReadBytes = txPipeline?.getTotalReadBytes() ?: if (state.role == DeviceRole.SENDER) state.transferredBytes else 0L
+        val totalWrittenBytes = rxPipeline?.getTotalWrittenBytes() ?: if (state.role == DeviceRole.RECEIVER) state.transferredBytes else 0L
+
+        val root = JSONObject()
+        // Treat active P2P LAN node as connected so Web UI controls remain active without relay server
+        root.put("wsConnected", state.p2pActive || state.wsConnected)
+        root.put("p2pConnected", state.transportMode == PeerTransport.P2P_LAN || state.p2pActive)
+        root.put("p2pActive", state.p2pActive)
+        root.put("relayEnabled", state.relayEnabled)
+        root.put("role", state.role.wireValue)
+        root.put("deviceName", state.deviceName)
+
+        if (state.sessionId != null && state.partnerPeer != null) {
+            val selfWeb = buildSelfPeerInfo(
+                state.transportMode ?: PeerTransport.P2P_LAN,
+                p2pNode.getLocalIpv4Address(),
+                p2pNode.listeningPort
+            ).toWebJson().apply { put("id", "self") }
+            val partnerWeb = state.partnerPeer.toWebJson()
+            root.put("pairSession", JSONObject().apply {
+                put("sessionId", state.sessionId)
+                put("selfId", "self")
+                put("peers", JSONArray().apply {
+                    put(selfWeb)
+                    put(partnerWeb)
+                })
+            })
+        } else {
+            root.put("pairSession", JSONObject.NULL)
+        }
+
+        root.put("discoveredPeers", JSONArray().apply {
+            for (p in state.discoveredPeers) put(p.toWebJson())
+        })
+        root.put("coupledDevices", JSONArray().apply {
+            for (c in state.coupledDevices) put(c.toWebJson())
+        })
+        root.put("incomingRequests", JSONArray().apply {
+            if (state.incomingRequestId != null && state.incomingFromPeer != null) {
+                put(JSONObject().apply {
+                    put("requestId", state.incomingRequestId)
+                    put("fromPeer", state.incomingFromPeer.toWebJson())
+                })
             }
+        })
+        if (state.outgoingRequestId != null && state.outgoingTargetPeer != null) {
+            root.put("outgoingRequest", JSONObject().apply {
+                put("requestId", state.outgoingRequestId)
+                put("targetPeer", state.outgoingTargetPeer.toWebJson())
+            })
+        } else {
+            root.put("outgoingRequest", JSONObject.NULL)
+        }
+        root.put("pairError", state.pairError ?: JSONObject.NULL)
+
+        root.put("activeFolderName", state.folderName)
+        root.put("activeStorageMode", if (state.folderName.isNotEmpty()) "fsa" else JSONObject.NULL)
+        root.put("activeProfileId", state.activeProfileId ?: JSONObject.NULL)
+        root.put("activeFileCount", state.scannedCount)
+        root.put("activeTotalBytes", state.scannedTotalBytes)
+        root.put("isScanning", state.isScanning)
+        if (state.isScanning) {
+            root.put("localScanProgress", JSONObject().apply {
+                put("current", state.scannedCount)
+                state.scanTotalEstimate?.let { put("total", it) }
+            })
+        } else {
+            root.put("localScanProgress", JSONObject.NULL)
+        }
+        root.put("folderError", state.folderError ?: JSONObject.NULL)
+        root.put("autoSyncSuppressed", state.autoSyncSuppressed)
+        root.put("localFilesVersion", state.localFilesVersion)
+        root.put("remoteFilesVersion", state.remoteFilesVersion)
+
+        root.put("remoteRole", state.partnerPeer?.role?.wireValue ?: JSONObject.NULL)
+        root.put("remoteDeviceName", state.partnerPeer?.deviceName ?: "")
+        root.put("remoteFolderName", state.remoteFolderName)
+        root.put("remotePhase", state.remotePhase?.toWebJson() ?: JSONObject.NULL)
+        root.put("localActivePaths", JSONArray(state.localActivePaths))
+        root.put("remoteActivePaths", JSONArray(state.remoteActivePaths))
+
+        root.put("savedProfiles", JSONArray().apply {
+            for (p in state.savedProfiles) {
+                val expectedSet = if (p.role == DeviceRole.SENDER) cachedPersistedReadUris else cachedPersistedWriteUris
+                val permitted = state.hasAllFilesAccess || expectedSet.contains(p.treeUriString) || persistedUris.contains(p.treeUriString)
+                put(p.toWebJson(permissionGranted = permitted))
+            }
+        })
+        root.put(
+            "pendingRestoreProfile",
+            state.pendingRestoreProfile?.toWebJson(permissionGranted = false) ?: JSONObject.NULL
+        )
+        root.put("syncHistory", JSONArray().apply {
+            for (r in state.syncHistory) put(r.toWebJson())
+        })
+        root.put("diagnosticLogs", JSONArray().apply {
+            for (l in state.logs) put(l.toWebJson())
+        })
+        root.put(
+            "diffSummary",
+            state.diffSummary?.toWebJson(maxItems = if (state.isBusy) 150 else 800) ?: JSONObject.NULL
+        )
+
+        val curPct = if (state.totalBytesToCopy > 0L) {
+            ((state.transferredBytes * 100L) / state.totalBytesToCopy).toInt().coerceIn(0, 100)
+        } else 0
+        root.put("progress", JSONObject().apply {
+            put("active", state.isBusy || state.isScanning)
+            put("phase", state.progressPhase)
+            put("totalFilesToCopy", state.totalFilesToCopy)
+            put("candidateFiles", state.candidateFiles)
+            put("completedFiles", state.completedFiles)
+            put("failedFiles", state.failedFiles)
+            put("skippedFiles", state.skippedFiles)
+            put("hashMismatchRetryCount", state.hashMismatchRetryCount)
+            put("totalBytesToCopy", state.totalBytesToCopy)
+            put("transferredBytes", state.transferredBytes)
+            put("currentFilePath", state.activeFilePath)
+            put("currentFileProgress", curPct)
+            put("speedBytesPerSec", state.speedBps)
+            put("startedAt", state.transferStartedAtMs)
+            put("message", state.phase)
+            put("activePaths", JSONArray(state.localActivePaths))
+            put("bufferMetrics", JSONObject().apply {
+                put("transportMode", if (state.transportMode == PeerTransport.RELAY) "ws" else "p2p")
+                put("activeConnections", activeLaneCount)
+                put("targetConnections", DataLaneManager.LANE_COUNT)
+                put("sendChunkBytes", SenderReadPipeline.CHUNK_SIZE_BYTES)
+                put("sendWindowBytes", state.readQueueBytes + transportQueued)
+                put("receiveBufferBytes", state.bufferCapacityBytes)
+                put("readBufferCapacityBytes", SenderReadPipeline.MAX_QUEUED_READ_BYTES)
+                put("readBufferUsedBytes", state.readQueueBytes)
+                put("readBytesPerSec", state.readSpeedBps)
+                put("transportBufferCapacityBytes", DataLaneManager.LANE_COUNT * DataLaneManager.HIGH_WATER_PER_LANE)
+                put("transportBufferUsedBytes", transportQueued)
+                put("transportBytesPerSec", state.speedBps)
+                put("writeBufferCapacityBytes", state.bufferCapacityBytes)
+                put("writeBufferUsedBytes", state.bufferUsedBytes)
+                put("writeBytesPerSec", state.writeSpeedBps)
+                put("writePaused", state.writePaused)
+                put("totalReadBytes", totalReadBytes)
+                put("totalWrittenBytes", totalWrittenBytes)
+                put("lastHeartbeatAt", System.currentTimeMillis())
+                put("lanes", JSONArray().apply {
+                    for (i in 0 until DataLaneManager.LANE_COUNT) {
+                        val l = lanes.find { it.laneIndex == i }
+                        put(JSONObject().apply {
+                            put("lane", i)
+                            put("open", l?.open == true)
+                            put("queuedBytes", l?.queueBytes ?: 0L)
+                            put("bufferedAmount", 0L)
+                            put("capacityBytes", l?.capacityBytes ?: DataLaneManager.HIGH_WATER_PER_LANE)
+                            put("bytesPerSec", if (state.writePaused) 0L else (l?.bytesPerSec ?: 0L))
+                            put("totalSentBytes", l?.totalSentBytes ?: 0L)
+                            put("congested", l?.congested == true)
+                        })
+                    }
+                })
+            })
+        })
+
+        root.put("statsHistory", JSONArray().apply {
+            for (pt in state.transferStats) put(pt.toWebJson())
+        })
+        root.put("options", state.options.toWebJson())
+        root.put("copyResultModal", state.copyResult?.toWebJson() ?: JSONObject.NULL)
+        root.put("startupPermRecord", state.startupPermRecord?.toWebJson() ?: JSONObject.NULL)
+        root.put("startupPermDialogNeeded", state.startupPermDialogNeeded)
+        root.put("senderDuplicateGroups", JSONArray().apply {
+            for (g in state.senderDuplicateGroups) put(g.toWebJson())
+        })
+        root.put("receiverDuplicateGroups", JSONArray().apply {
+            for (g in state.receiverDuplicateGroups) put(g.toWebJson())
+        })
+        return root.toString()
+    }
+
+    fun trimMemoryCaches(aggressive: Boolean = false) {
+        directPool.trimIdle(if (aggressive) 0L else 8L * 1024L * 1024L)
+        if (aggressive) {
+            safEngine?.clearCaches()
         }
     }
 
     fun destroy() {
+        scanGeneration.incrementAndGet()
+        duplicateScanJob?.cancel()
         p2pNode.shutdown()
-        txPipeline?.shutdown()
-        rxPipeline?.shutdown()
+        synchronized(pipelineLock) {
+            try { txPipeline?.shutdown() } catch (_: Throwable) {}
+            try { rxPipeline?.shutdown() } catch (_: Throwable) {}
+        }
         laneManager.disconnect()
         p2pControlWs?.close(1000, "destroy")
         controlWs?.close(1000, "destroy")
         scanExecutor.shutdownNow()
+        try { flushPendingHashCacheSync() } catch (_: Throwable) {}
+        try { persistence.saveDiagnosticLogs(_uiState.value.logs) } catch (_: Throwable) {}
+        logPersistExecutor.shutdown()
         directPool.clear()
+        try { hashCacheDb.close() } catch (_: Throwable) {}
         SyncForegroundService.stop(appContext)
+    }
+
+    private fun scheduleHashCacheFlush() {
+        if (!hashCacheFlushScheduled.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                delay(60L)
+                flushPendingHashCacheSync()
+            } catch (_: Throwable) {
+            } finally {
+                hashCacheFlushScheduled.set(false)
+                val hasMore = synchronized(hashCacheQueueLock) {
+                    pendingHashUpserts.values.any { it.isNotEmpty() } ||
+                        pendingHashDeletes.values.any { it.isNotEmpty() }
+                }
+                if (hasMore) {
+                    scheduleHashCacheFlush()
+                }
+            }
+        }
+    }
+
+    private fun flushPendingHashCacheSync() {
+        while (true) {
+            var deleteBatch: Pair<Pair<DeviceRole, String>, List<String>>? = null
+            var upsertBatch: Pair<PendingHashUpsertKey, List<HashCacheEntryInput>>? = null
+            synchronized(hashCacheQueueLock) {
+                val delIter = pendingHashDeletes.entries.iterator()
+                while (delIter.hasNext()) {
+                    val (key, set) = delIter.next()
+                    if (set.isEmpty()) {
+                        delIter.remove()
+                        continue
+                    }
+                    val list = set.take(1000)
+                    for (p in list) set.remove(p)
+                    if (set.isEmpty()) delIter.remove()
+                    deleteBatch = key to list
+                    break
+                }
+                if (deleteBatch == null) {
+                    val upIter = pendingHashUpserts.entries.iterator()
+                    while (upIter.hasNext()) {
+                        val (key, map) = upIter.next()
+                        if (map.isEmpty()) {
+                            upIter.remove()
+                            continue
+                        }
+                        val list = ArrayList<HashCacheEntryInput>(map.size.coerceAtMost(1000))
+                        val mapIter = map.entries.iterator()
+                        while (mapIter.hasNext() && list.size < 1000) {
+                            list.add(mapIter.next().value)
+                            mapIter.remove()
+                        }
+                        if (map.isEmpty()) upIter.remove()
+                        upsertBatch = key to list
+                        break
+                    }
+                }
+            }
+            if (deleteBatch == null && upsertBatch == null) break
+            deleteBatch?.let { (key, paths) ->
+                try {
+                    hashCacheDb.deleteEntries(key.first, key.second, paths)
+                } catch (_: Throwable) {
+                }
+            }
+            upsertBatch?.let { (key, entries) ->
+                try {
+                    hashCacheDb.upsertEntries(key.role, key.rootFolder, key.rootFolderName, entries)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun persistHashCacheEntriesAsync(
+        role: DeviceRole,
+        rootFolder: String?,
+        rootFolderName: String,
+        entries: List<HashCacheEntryInput>
+    ) {
+        if (rootFolder.isNullOrEmpty() || entries.isEmpty()) return
+        synchronized(hashCacheQueueLock) {
+            val key = PendingHashUpsertKey(role, rootFolder, rootFolderName)
+            val map = pendingHashUpserts.getOrPut(key) { LinkedHashMap() }
+            for (e in entries) {
+                if (e.relativePath.isNotEmpty() && e.sha256.isNotEmpty()) {
+                    map[e.relativePath] = e
+                }
+            }
+            pendingHashDeletes[role to rootFolder]?.let { delSet ->
+                for (e in entries) delSet.remove(e.relativePath)
+            }
+        }
+        scheduleHashCacheFlush()
+    }
+
+    private fun deleteHashCacheEntriesAsync(
+        role: DeviceRole,
+        rootFolder: String?,
+        relativePaths: List<String>
+    ) {
+        if (rootFolder.isNullOrEmpty() || relativePaths.isEmpty()) return
+        synchronized(hashCacheQueueLock) {
+            val pairKey = role to rootFolder
+            val set = pendingHashDeletes.getOrPut(pairKey) { LinkedHashSet() }
+            for (p in relativePaths) {
+                if (p.isNotEmpty()) set.add(p)
+            }
+            for ((k, map) in pendingHashUpserts) {
+                if (k.role == role && k.rootFolder == rootFolder) {
+                    for (p in relativePaths) map.remove(p)
+                }
+            }
+        }
+        scheduleHashCacheFlush()
     }
 }

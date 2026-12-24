@@ -2,6 +2,7 @@ package com.syncbridge.nativeapp.protocol
 
 import com.syncbridge.nativeapp.pipeline.DirectBufferPool
 import com.syncbridge.nativeapp.pipeline.PooledDirectBuffer
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -18,11 +19,11 @@ enum class DeviceRole(val wireValue: String) {
     }
 }
 
-enum class DiffStatus(val labelJa: String) {
-    NEW("新規コピー"),
-    UPDATED("差分更新"),
-    UNCHANGED("スキップ"),
-    DELETED("削除対象")
+enum class DiffStatus(val wireValue: String, val labelJa: String) {
+    NEW("new", "新規コピー"),
+    UPDATED("updated", "差分更新"),
+    UNCHANGED("unchanged", "スキップ"),
+    DELETED("deleted", "削除対象")
 }
 
 data class FileEntryMeta(
@@ -30,7 +31,14 @@ data class FileEntryMeta(
     val size: Long,
     val lastModified: Long,
     val hash: String? = null
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("relativePath", relativePath)
+        put("size", size)
+        put("lastModified", lastModified)
+        if (!hash.isNullOrEmpty()) put("hash", hash)
+    }
+}
 
 data class ManifestEntry(
     val relativePath: String,
@@ -100,6 +108,21 @@ data class PeerInfo(
         if (port != null) put("port", port)
     }
 
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        if (!deviceId.isNullOrEmpty()) put("deviceId", deviceId)
+        put("role", role.wireValue)
+        put("deviceName", deviceName)
+        if (!folderName.isNullOrEmpty()) put("folderName", folderName)
+        if (!storageMode.isNullOrEmpty()) {
+            put("storageMode", if (storageMode == "saf-native") "fsa" else storageMode)
+        }
+        put("ready", ready)
+        if (fileCount != null) put("fileCount", fileCount)
+        if (totalBytes != null) put("totalBytes", totalBytes)
+        put("busy", busy)
+    }
+
     companion object {
         fun fromJson(obj: JSONObject, defaultTransport: PeerTransport = PeerTransport.RELAY): PeerInfo {
             val transportRaw = obj.optString("transport", "")
@@ -131,7 +154,13 @@ data class SyncOptions(
     val deleteRemoved: Boolean = false,
     val verifyHashOnMtimeMismatch: Boolean = true,
     val skipHiddenFiles: Boolean = true
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("deleteRemoved", deleteRemoved)
+        put("verifyHashOnMtimeMismatch", verifyHashOnMtimeMismatch)
+        put("skipHiddenFiles", skipHiddenFiles)
+    }
+}
 
 data class SyncScope(
     val selectedFolderPaths: List<String>,
@@ -147,10 +176,22 @@ data class DiffItem(
     val destSize: Long? = null,
     val sourceHash: String? = null,
     val reason: String
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("relativePath", relativePath)
+        put("destRelativePath", destRelativePath)
+        put("status", status.wireValue)
+        put("sourceSize", sourceSize)
+        put("sourceLastModified", sourceLastModified)
+        if (destSize != null) put("destSize", destSize)
+        if (!sourceHash.isNullOrEmpty()) put("sourceHash", sourceHash)
+        put("reason", reason)
+    }
+}
 
 data class DiffSummary(
     val totalSourceFiles: Int,
+    val candidateFiles: Int = totalSourceFiles,
     val totalSourceBytes: Long,
     val newCount: Int,
     val updatedCount: Int,
@@ -160,7 +201,30 @@ data class DiffSummary(
     val bytesToTransfer: Long,
     val bytesSaved: Long,
     val items: List<DiffItem>
-)
+) {
+    fun toWebJson(maxItems: Int = 1500): JSONObject = JSONObject().apply {
+        put("totalSourceFiles", totalSourceFiles)
+        put("candidateFiles", candidateFiles)
+        put("totalSourceBytes", totalSourceBytes)
+        put("newCount", newCount)
+        put("updatedCount", updatedCount)
+        put("unchangedCount", unchangedCount)
+        put("deletedCount", deletedCount)
+        put("transferFileCount", transferFileCount)
+        put("bytesToTransfer", bytesToTransfer)
+        put("bytesSaved", bytesSaved)
+        val arr = JSONArray()
+        val prioritized = items.filter { it.status != DiffStatus.UNCHANGED }.take(maxItems)
+        for (it in prioritized) arr.put(it.toWebJson())
+        if (prioritized.size < maxItems) {
+            val remaining = maxItems - prioritized.size
+            for (it in items.filter { it.status == DiffStatus.UNCHANGED }.take(remaining)) {
+                arr.put(it.toWebJson())
+            }
+        }
+        put("items", arr)
+    }
+}
 
 data class SavedFolderProfile(
     val id: String,
@@ -169,14 +233,36 @@ data class SavedFolderProfile(
     val treeUriString: String,
     val lastSyncAt: Long,
     val lastFileCount: Int,
-    val lastTotalBytes: Long
-)
+    val lastTotalBytes: Long,
+    val createdAt: Long = lastSyncAt,
+    val lastPeerName: String? = null
+) {
+    fun toWebJson(permissionGranted: Boolean = true): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("role", role.wireValue)
+        put("folderName", folderName)
+        put("storageMode", "fsa")
+        put("createdAt", if (createdAt > 0L) createdAt else lastSyncAt)
+        if (lastSyncAt > 0L) put("lastSyncAt", lastSyncAt)
+        if (!lastPeerName.isNullOrEmpty()) put("lastPeerName", lastPeerName)
+        put("lastFileCount", lastFileCount)
+        put("lastTotalBytes", lastTotalBytes)
+        put("permissionGranted", permissionGranted)
+        put("manifest", JSONObject())
+    }
+}
 
 data class CoupledDeviceEntry(
     val selfDeviceName: String,
     val partnerDeviceName: String,
     val coupledAt: Long
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("selfDeviceName", selfDeviceName)
+        put("partnerDeviceName", partnerDeviceName)
+        put("coupledAt", coupledAt)
+    }
+}
 
 data class SyncRecord(
     val id: String,
@@ -186,31 +272,105 @@ data class SyncRecord(
     val startedAt: Long,
     val completedAt: Long,
     val totalFilesScanned: Int,
+    val candidateFiles: Int = totalFilesScanned,
     val copiedFiles: Int,
     val skippedFiles: Int,
     val deletedFiles: Int,
+    val hashMismatchRetryCount: Int = 0,
     val bytesTransferred: Long,
     val bytesSaved: Long,
     val status: String,
     val errorMessage: String? = null
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("role", role.wireValue)
+        put("folderName", folderName)
+        put("peerName", peerName)
+        put("startedAt", startedAt)
+        put("completedAt", completedAt)
+        put("durationMs", (completedAt - startedAt).coerceAtLeast(0L))
+        put("totalFilesScanned", totalFilesScanned)
+        put("candidateFiles", candidateFiles)
+        put("copiedFiles", copiedFiles)
+        put("skippedFiles", skippedFiles)
+        put("deletedFiles", deletedFiles)
+        put("hashMismatchRetryCount", hashMismatchRetryCount)
+        put("bytesTransferred", bytesTransferred)
+        put("bytesSaved", bytesSaved)
+        put("status", status)
+        if (!errorMessage.isNullOrEmpty()) put("errorMessage", errorMessage)
+    }
+}
 
 data class CopyResultSummary(
+    val id: String,
+    val role: DeviceRole,
     val status: String,
     val folderName: String,
     val peerName: String,
+    val startedAt: Long,
+    val completedAt: Long,
     val durationMs: Long,
     val totalFilesScanned: Int,
+    val candidateFiles: Int = totalFilesScanned,
+    val totalSourceBytes: Long,
+    val totalFilesToCopy: Int,
+    val newCount: Int,
+    val updatedCount: Int,
+    val bytesToTransfer: Long,
     val copiedFiles: Int,
     val skippedFiles: Int,
+    val duplicateSkippedFiles: Int,
     val deletedFiles: Int,
     val failedFiles: Int,
-    val verifiedFiles: Int,
+    val hashMismatchRetryCount: Int = 0,
     val bytesTransferred: Long,
-    val bytesSaved: Long
-)
+    val bytesSaved: Long,
+    val verifiedFiles: Int,
+    val reCopiedFiles: Int = 0,
+    val verificationFailedFiles: Int = failedFiles,
+    val reCopyRequiredPaths: List<String> = emptyList(),
+    val errorMessage: String? = null
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("role", role.wireValue)
+        put("status", status)
+        put("folderName", folderName)
+        put("peerName", peerName)
+        put("startedAt", startedAt)
+        put("completedAt", completedAt)
+        put("durationMs", durationMs)
+        put("totalFilesScanned", totalFilesScanned)
+        put("candidateFiles", candidateFiles)
+        put("totalSourceBytes", totalSourceBytes)
+        put("totalFilesToCopy", totalFilesToCopy)
+        put("newCount", newCount)
+        put("updatedCount", updatedCount)
+        put("bytesToTransfer", bytesToTransfer)
+        put("copiedFiles", copiedFiles)
+        put("skippedFiles", skippedFiles)
+        put("duplicateSkippedFiles", duplicateSkippedFiles)
+        put("deletedFiles", deletedFiles)
+        put("failedFiles", failedFiles)
+        put("hashMismatchRetryCount", hashMismatchRetryCount)
+        put("bytesTransferred", bytesTransferred)
+        put("bytesSaved", bytesSaved)
+        put("verifiedFiles", verifiedFiles)
+        put("reCopiedFiles", reCopiedFiles)
+        put("verificationFailedFiles", verificationFailedFiles)
+        put("reCopyRequiredPaths", JSONArray(reCopyRequiredPaths))
+        if (!errorMessage.isNullOrEmpty()) put("errorMessage", errorMessage)
+    }
+}
 
-enum class LogLevel { INFO, WARN, ERROR, SUCCESS }
+enum class LogLevel(val wireValue: String) {
+    INFO("info"),
+    WARN("warn"),
+    ERROR("error"),
+    SUCCESS("success")
+}
 
 data class DiagnosticLogEntry(
     val id: String,
@@ -219,7 +379,16 @@ data class DiagnosticLogEntry(
     val category: String,
     val message: String,
     val detail: String? = null
-)
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("id", id)
+        put("timestamp", timestamp)
+        put("level", level.wireValue)
+        put("category", category)
+        put("message", message)
+        if (!detail.isNullOrEmpty()) put("detail", detail)
+    }
+}
 
 data class FolderSummaryNode(
     val name: String,
@@ -239,8 +408,152 @@ data class TransferStatPoint(
     val speedBytesPerSec: Long,
     val readBytesPerSec: Long,
     val writeBytesPerSec: Long,
-    val transferredBytes: Long
-)
+    val transferredBytes: Long,
+    val timestamp: Long = System.currentTimeMillis()
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("elapsedSec", elapsedSec)
+        put("speedBytesPerSec", speedBytesPerSec)
+        put("readBytesPerSec", readBytesPerSec)
+        put("writeBytesPerSec", writeBytesPerSec)
+        put("transferredBytes", transferredBytes)
+        put("timestamp", timestamp)
+    }
+}
+
+data class PeerPhaseInfo(
+    val phase: String,
+    val detail: String? = null,
+    val current: Int? = null,
+    val total: Int? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val activePaths: List<String> = emptyList(),
+    val operation: String? = null
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("phase", phase)
+        if (!detail.isNullOrEmpty()) put("detail", detail)
+        if (current != null) put("current", current)
+        if (total != null) put("total", total)
+        put("updatedAt", updatedAt)
+        if (activePaths.isNotEmpty()) put("activePaths", JSONArray(activePaths))
+        if (!operation.isNullOrEmpty()) put("operation", operation)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): PeerPhaseInfo {
+            val activeArr = obj.optJSONArray("activePaths")
+            val activeList = if (activeArr != null) {
+                List(activeArr.length()) { idx -> activeArr.optString(idx) }.filter { it.isNotEmpty() }
+            } else emptyList()
+            return PeerPhaseInfo(
+                phase = obj.optString("phase", "idle"),
+                detail = obj.optString("detail", "").takeIf { it.isNotEmpty() },
+                current = if (obj.has("current") && !obj.isNull("current")) obj.optInt("current") else null,
+                total = if (obj.has("total") && !obj.isNull("total")) obj.optInt("total") else null,
+                updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
+                activePaths = activeList,
+                operation = obj.optString("operation", "").takeIf { it.isNotEmpty() }
+            )
+        }
+    }
+}
+
+data class DuplicateFileEntry(
+    val relativePath: String,
+    val folderPath: String,
+    val fileName: String,
+    val size: Long,
+    val lastModified: Long
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("relativePath", relativePath)
+        put("folderPath", folderPath)
+        put("fileName", fileName)
+        put("size", size)
+        put("lastModified", lastModified)
+    }
+}
+
+data class SenderDuplicateCandidate(
+    val entry: DuplicateFileEntry,
+    val isNewer: Boolean,
+    val copySkipped: Boolean
+) {
+    fun toWebJson(): JSONObject = entry.toWebJson().apply {
+        put("isNewer", isNewer)
+        put("copySkipped", copySkipped)
+    }
+}
+
+data class SenderDuplicateGroup(
+    val groupId: String,
+    val hash: String,
+    val size: Long,
+    val keepFile: DuplicateFileEntry,
+    val candidates: List<SenderDuplicateCandidate>
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("groupId", groupId)
+        put("hash", hash)
+        put("size", size)
+        put("keepFile", keepFile.toWebJson())
+        put("candidates", JSONArray().apply {
+            for (c in candidates) put(c.toWebJson())
+        })
+    }
+}
+
+data class ReceiverDuplicateEntry(
+    val entry: DuplicateFileEntry,
+    val isOldest: Boolean
+) {
+    fun toWebJson(): JSONObject = entry.toWebJson().apply {
+        put("isOldest", isOldest)
+    }
+}
+
+data class ReceiverDuplicateGroup(
+    val groupId: String,
+    val hash: String,
+    val size: Long,
+    val kind: String,
+    val oldestLastModified: Long,
+    val entries: List<ReceiverDuplicateEntry>
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("groupId", groupId)
+        put("hash", hash)
+        put("size", size)
+        put("kind", kind)
+        put("oldestLastModified", oldestLastModified)
+        put("entries", JSONArray().apply {
+            for (e in entries) put(e.toWebJson())
+        })
+    }
+}
+
+data class StartupStoragePermissionRecord(
+    val granted: Boolean,
+    val persistent: Boolean,
+    val storagePersisted: Boolean,
+    val method: String = "fsa",
+    val folderName: String? = null,
+    val role: DeviceRole? = null,
+    val grantedAt: Long = System.currentTimeMillis(),
+    val lastVerifiedAt: Long = System.currentTimeMillis()
+) {
+    fun toWebJson(): JSONObject = JSONObject().apply {
+        put("granted", granted)
+        put("persistent", persistent)
+        put("storagePersisted", storagePersisted)
+        put("method", method)
+        if (!folderName.isNullOrEmpty()) put("folderName", folderName)
+        if (role != null) put("role", role.wireValue)
+        put("grantedAt", grantedAt)
+        put("lastVerifiedAt", lastVerifiedAt)
+    }
+}
 
 data class ChunkHeader(
     val transferId: String,
@@ -348,9 +661,9 @@ object SyncBinaryCodec {
                 if (buf.remaining() < 4) break
                 val headerLen = buf.int
                 if (headerLen <= 0 || buf.remaining() < headerLen + 4) break
-                val hBytes = ByteArray(headerLen)
-                buf.get(hBytes)
-                val header = ChunkHeader.fromJson(JSONObject(String(hBytes, Charsets.UTF_8)))
+                val headerJsonStr = String(frameBytes, buf.position(), headerLen, Charsets.UTF_8)
+                buf.position(buf.position() + headerLen)
+                val header = ChunkHeader.fromJson(JSONObject(headerJsonStr))
                 val payloadLen = buf.int
                 if (payloadLen < 0 || buf.remaining() < payloadLen) break
                 val pooled = pool.acquire(payloadLen.coerceAtLeast(1))
@@ -370,9 +683,9 @@ object SyncBinaryCodec {
 
         val headerLen = buf.int
         if (headerLen <= 0 || buf.remaining() < headerLen) return emptyList()
-        val hBytes = ByteArray(headerLen)
-        buf.get(hBytes)
-        val header = ChunkHeader.fromJson(JSONObject(String(hBytes, Charsets.UTF_8)))
+        val headerJsonStr = String(frameBytes, buf.position(), headerLen, Charsets.UTF_8)
+        buf.position(buf.position() + headerLen)
+        val header = ChunkHeader.fromJson(JSONObject(headerJsonStr))
         val payloadLen = buf.remaining()
         val pooled = pool.acquire(payloadLen.coerceAtLeast(1))
         val direct = pooled.buffer

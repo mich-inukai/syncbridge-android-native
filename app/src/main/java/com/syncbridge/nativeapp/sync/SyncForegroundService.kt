@@ -24,18 +24,24 @@ class SyncForegroundService : Service() {
         private const val EXTRA_STATUS = "status_text"
 
         fun startOrUpdate(context: Context, statusText: String) {
-            val intent = Intent(context, SyncForegroundService::class.java).apply {
-                putExtra(EXTRA_STATUS, statusText)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                val intent = Intent(context, SyncForegroundService::class.java).apply {
+                    putExtra(EXTRA_STATUS, statusText)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Throwable) {
             }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, SyncForegroundService::class.java))
+            try {
+                context.stopService(Intent(context, SyncForegroundService::class.java))
+            } catch (_: Throwable) {
+            }
         }
     }
 
@@ -45,31 +51,41 @@ class SyncForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannel()
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SyncBridge::TransferWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(60 * 60 * 1000L)
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SyncBridge::TransferWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L)
+            }
+        } catch (_: Throwable) {
         }
-        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
-        wifiLock = wm.createWifiLock(mode, "SyncBridge::TransferWifiLock").apply {
-            setReferenceCounted(false)
-            acquire()
+        try {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wm?.createWifiLock(mode, "SyncBridge::TransferWifiLock")?.apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        } catch (_: Throwable) {
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val text = intent?.getStringExtra(EXTRA_STATUS) ?: "ファイル同期パイプライン稼働中..."
-        val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            val notification = buildNotification(text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Throwable) {
+            stopSelf()
         }
         return START_NOT_STICKY
     }
@@ -77,10 +93,13 @@ class SyncForegroundService : Service() {
     override fun onDestroy() {
         try {
             wakeLock?.takeIf { it.isHeld }?.release()
-            wifiLock?.takeIf { it.isHeld }?.release()
-        } finally {
-            super.onDestroy()
+        } catch (_: Throwable) {
         }
+        try {
+            wifiLock?.takeIf { it.isHeld }?.release()
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

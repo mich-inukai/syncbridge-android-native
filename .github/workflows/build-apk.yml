@@ -3,9 +3,11 @@ name: Build Android APK
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
   build-apk:
@@ -26,22 +28,69 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build Debug APK
+      - name: Decode release signing keystore
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
         run: |
+          set -euo pipefail
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/release-keystore.p12"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=${RUNNER_TEMP}/release-keystore.p12" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Android APK
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ steps.keystore.outputs.keystore_path }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TASK="assembleDebug"
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            TASK="assembleRelease"
+          fi
           if [ -f "settings.gradle.kts" ]; then
-            gradle assembleDebug --no-daemon
+            gradle "$TASK" --no-daemon
           elif [ -f "android-native/settings.gradle.kts" ]; then
-            gradle -p android-native assembleDebug --no-daemon
+            gradle -p android-native "$TASK" --no-daemon
           else
             echo "settings.gradle.kts がリポジトリ内に見つかりません。"
             exit 1
           fi
 
-      - name: Upload Debug APK Artifact
+      - name: Stage APK without directory structure
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf apk-output
+          mkdir -p apk-output
+          APK_FILE=""
+          if [ "${{ steps.keystore.outputs.signed }}" = "true" ]; then
+            APK_FILE="$(find . -path '*/build/outputs/apk/release/*.apk' -type f | head -n 1 || true)"
+          fi
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE="$(find . -path '*/build/outputs/apk/debug/*.apk' -type f | head -n 1 || true)"
+          fi
+          if [ -z "$APK_FILE" ]; then
+            echo "APK ファイルが見つかりません。"
+            exit 1
+          fi
+          cp -f "$APK_FILE" "apk-output/syncbridge.apk"
+          ls -la apk-output
+
+      - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: syncbridge-native-debug-apk
-          path: |
-            app/build/outputs/apk/debug/*.apk
-            android-native/app/build/outputs/apk/debug/*.apk
+          name: syncbridge-apk-a2d8309e264f
+          path: apk-output/
           if-no-files-found: error
