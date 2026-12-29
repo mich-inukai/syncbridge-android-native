@@ -12,9 +12,11 @@ import android.provider.Settings
 import com.syncbridge.nativeapp.p2p.P2pLanNode
 import com.syncbridge.nativeapp.pipeline.DataLaneManager
 import com.syncbridge.nativeapp.pipeline.DirectBufferPool
+import com.syncbridge.nativeapp.pipeline.InternalStagingManager
 import com.syncbridge.nativeapp.pipeline.LaneStatusSnapshot
 import com.syncbridge.nativeapp.pipeline.ReceiverWritePipeline
 import com.syncbridge.nativeapp.pipeline.SenderReadPipeline
+import com.syncbridge.nativeapp.pipeline.StagingStatusSnapshot
 import com.syncbridge.nativeapp.pipeline.StorageSafEngine
 import com.syncbridge.nativeapp.protocol.CopyResultSummary
 import com.syncbridge.nativeapp.protocol.CoupledDeviceEntry
@@ -35,6 +37,7 @@ import com.syncbridge.nativeapp.protocol.ReceiverDuplicateGroup
 import com.syncbridge.nativeapp.protocol.SavedFolderProfile
 import com.syncbridge.nativeapp.protocol.SenderDuplicateCandidate
 import com.syncbridge.nativeapp.protocol.SenderDuplicateGroup
+import com.syncbridge.nativeapp.protocol.StagingMode
 import com.syncbridge.nativeapp.protocol.StartupStoragePermissionRecord
 import com.syncbridge.nativeapp.protocol.StorageIoMode
 import com.syncbridge.nativeapp.protocol.SyncOptions
@@ -151,6 +154,19 @@ data class SyncUiState(
     val senderDuplicateGroups: List<SenderDuplicateGroup> = emptyList(),
     val receiverDuplicateGroups: List<ReceiverDuplicateGroup> = emptyList(),
     val batteryOptimizationIgnored: Boolean = false,
+    val isExternalSdDest: Boolean = false,
+    val stagingActive: Boolean = false,
+    val stagingPhase: String = "idle",
+    val stagingTotalFiles: Int = 0,
+    val stagingCommittedFiles: Int = 0,
+    val stagingVerifiedFiles: Int = 0,
+    val stagingFailedFiles: Int = 0,
+    val stagingPendingFiles: Int = 0,
+    val stagingUsedBytes: Long = 0L,
+    val stagingQuotaBytes: Long = 0L,
+    val internalFreeBytes: Long = 0L,
+    val stagingCommitSpeedBps: Long = 0L,
+    val stagingActivePath: String = "",
     val logs: List<DiagnosticLogEntry> = emptyList()
 )
 
@@ -220,6 +236,132 @@ class SyncBridgeEngine(private val appContext: Context) {
     private var rxPipeline: ReceiverWritePipeline? = null
     private var txPipeline: SenderReadPipeline? = null
     private val pipelineLock = Any()
+    @Volatile
+    private var lastVerifyProgressAtMs: Long = 0L
+    @Volatile
+    private var activeTransferUsedStaging: Boolean = false
+
+    private val stagingManager: InternalStagingManager by lazy {
+        InternalStagingManager(
+            appContext = appContext,
+            bufferPool = directPool,
+            onStatusChanged = { snap -> applyStagingStatus(snap) },
+            onFileVerified = { entry, mtime, actualHash ->
+                val meta = FileEntryMeta(entry.relativePath, entry.expectedSize, mtime, actualHash)
+                val prev = localFilesByPath.put(entry.relativePath, meta)
+                val delta = entry.expectedSize - (prev?.size ?: 0L)
+                if (delta != 0L) localTotalBytes.addAndGet(delta)
+                destManifest[entry.relativePath] = ManifestEntry(
+                    relativePath = entry.relativePath,
+                    sourceSize = entry.expectedSize,
+                    sourceLastModified = entry.lastModified,
+                    sourceHash = actualHash,
+                    destSize = entry.expectedSize,
+                    destLastModifiedAtBackup = mtime,
+                    backedUpAt = System.currentTimeMillis()
+                )
+                if (actualHash.isNotEmpty()) {
+                    persistHashCacheEntriesAsync(
+                        role = DeviceRole.RECEIVER,
+                        rootFolder = entry.treeUri.ifEmpty { activeTreeUri?.toString() },
+                        rootFolderName = _uiState.value.folderName,
+                        entries = listOf(
+                            HashCacheEntryInput(
+                                relativePath = entry.relativePath,
+                                size = entry.expectedSize,
+                                lastModified = mtime,
+                                sha256 = actualHash
+                            )
+                        )
+                    )
+                }
+            },
+            onFileFailed = { entry, reason ->
+                receiverWrittenPaths.remove(entry.relativePath)
+                destManifest.remove(entry.relativePath)
+                pendingWritten.remove(entry.relativePath)
+                val removed = localFilesByPath.remove(entry.relativePath)
+                if (removed != null) localTotalBytes.addAndGet(-removed.size)
+                deleteHashCacheEntriesAsync(
+                    role = DeviceRole.RECEIVER,
+                    rootFolder = entry.treeUri.ifEmpty { activeTreeUri?.toString() },
+                    relativePaths = listOf(entry.relativePath)
+                )
+                appendLog(LogLevel.ERROR, "worker", "SD保存/検証エラー (${entry.relativePath}): $reason")
+            },
+            onBatchComplete = { _, _, total, verified, failed ->
+                val engine = safEngine
+                if (engine != null) {
+                    scope.launch {
+                        try {
+                            flushPendingHashCacheSync()
+                            engine.writeManifest(destManifest)
+                        } catch (t: Throwable) {
+                            appendLog(LogLevel.WARN, "sync", "マニフェスト保存警告: ${t.message}")
+                        }
+                    }
+                }
+                val snapshotFiles = localFilesByPath.values.sortedBy { it.relativePath }
+                localFiles = snapshotFiles
+                val finalTotal = snapshotFiles.sumOf { it.size }
+                localTotalBytes.set(finalTotal)
+                val ver = localVersionGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        scannedCount = snapshotFiles.size,
+                        scannedTotalBytes = finalTotal,
+                        localFilesVersion = ver,
+                        localFolders = DiffAndTreeEngine.buildFolderSummaries(snapshotFiles),
+                        failedFiles = maxOf(it.failedFiles, failed),
+                        phase = if (failed == 0) "SD保存・一括検証完了 ($verified/$total)" else "SD保存完了 (失敗 ${failed}件)"
+                    )
+                }
+                appendLog(
+                    if (failed == 0) LogLevel.SUCCESS else LogLevel.WARN,
+                    "sync",
+                    "バックグラウンドSD保存・全件一括SHA検証完了: 対象 ${total}件 / 検証OK ${verified}件 / 失敗 ${failed}件"
+                )
+                if (!_uiState.value.isBusy) {
+                    SyncForegroundService.stop(appContext)
+                }
+            },
+            onLog = { lvl, msg ->
+                val mapped = when (lvl) {
+                    "error" -> LogLevel.ERROR
+                    "warn" -> LogLevel.WARN
+                    "success" -> LogLevel.SUCCESS
+                    else -> LogLevel.INFO
+                }
+                appendLog(mapped, "worker", msg)
+            }
+        )
+    }
+
+    private fun applyStagingStatus(snap: StagingStatusSnapshot) {
+        _uiState.update {
+            it.copy(
+                stagingActive = snap.active,
+                stagingPhase = snap.phase,
+                stagingTotalFiles = snap.totalFiles,
+                stagingCommittedFiles = snap.committedFiles,
+                stagingVerifiedFiles = snap.verifiedFiles,
+                stagingFailedFiles = snap.failedFiles,
+                stagingPendingFiles = snap.pendingStagedFiles,
+                stagingUsedBytes = snap.usedStagedBytes,
+                stagingQuotaBytes = snap.effectiveQuotaBytes,
+                internalFreeBytes = snap.freeInternalBytes,
+                stagingCommitSpeedBps = snap.commitSpeedBps,
+                stagingActivePath = snap.activePath
+            )
+        }
+        if (snap.active && !_uiState.value.isBusy) {
+            val notifText = when (snap.phase) {
+                "verifying" -> "SD一括SHA検証中 (${snap.verifiedFiles}/${snap.committedFiles})"
+                else -> "SDカードへ保存中 (${snap.committedFiles}/${snap.totalFiles})"
+            }
+            SyncForegroundService.startOrUpdate(appContext, notifText)
+        }
+    }
 
     private val scanGeneration = AtomicInteger(0)
     @Volatile
@@ -421,6 +563,14 @@ class SyncBridgeEngine(private val appContext: Context) {
                 }
                 if (tick % 6 == 0) {
                     refreshP2pEndpointStatus()
+                    val sp = stagingManager.getSpaceSnapshot()
+                    _uiState.update {
+                        it.copy(
+                            internalFreeBytes = sp.freeInternalBytes,
+                            stagingQuotaBytes = sp.effectiveQuotaBytes,
+                            stagingUsedBytes = sp.usedStagedBytes
+                        )
+                    }
                 }
                 if (tick % 20 == 0 &&
                     _uiState.value.relayEnabled &&
@@ -818,7 +968,8 @@ class SyncBridgeEngine(private val appContext: Context) {
             val next = SyncOptions(
                 deleteRemoved = obj.optBoolean("deleteRemoved", prev.deleteRemoved),
                 verifyHashOnMtimeMismatch = obj.optBoolean("verifyHashOnMtimeMismatch", prev.verifyHashOnMtimeMismatch),
-                skipHiddenFiles = obj.optBoolean("skipHiddenFiles", prev.skipHiddenFiles)
+                skipHiddenFiles = obj.optBoolean("skipHiddenFiles", prev.skipHiddenFiles),
+                stagingMode = if (obj.has("stagingMode")) StagingMode.fromWire(obj.optString("stagingMode")) else prev.stagingMode
             )
             updateOptions(next)
         } catch (_: Throwable) {
@@ -1130,6 +1281,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                         rxPipeline = ReceiverWritePipeline(
                         safEngine = created,
                         bufferPool = directPool,
+                        stagingManager = stagingManager,
                         onFlowControl = { used, cap, paused ->
                             sendControlJson(JSONObject().apply {
                                 put("type", "sync:flow-control")
@@ -1151,13 +1303,17 @@ class SyncBridgeEngine(private val appContext: Context) {
                         onFilesWrittenBatch = { writtenBatch ->
                             val ackArr = JSONArray()
                             val cacheEntries = ArrayList<HashCacheEntryInput>(writtenBatch.size)
+                            val isStaging = stagingManager.isStagingActive()
                             var deltaBytes = 0L
                             for (item in writtenBatch) {
-                                val meta = FileEntryMeta(item.relativePath, item.destSize, item.destLastModified, item.sourceHash)
+                                // In direct SD mode, defer storing the final SHA-256 hash until the
+                                // single sequential post-copy batch verification pass finishes.
+                                val storedHash = if (isStaging) item.sourceHash else null
+                                val meta = FileEntryMeta(item.relativePath, item.destSize, item.destLastModified, storedHash)
                                 val prev = localFilesByPath.put(item.relativePath, meta)
                                 deltaBytes += item.destSize - (prev?.size ?: 0L)
                                 receiverWrittenPaths.add(item.relativePath)
-                                if (!item.sourceHash.isNullOrEmpty()) {
+                                if (isStaging && !item.sourceHash.isNullOrEmpty()) {
                                     cacheEntries.add(
                                         HashCacheEntryInput(
                                             relativePath = item.relativePath,
@@ -1171,7 +1327,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                                     relativePath = item.relativePath,
                                     sourceSize = item.destSize,
                                     sourceLastModified = item.destLastModified,
-                                    sourceHash = item.sourceHash,
+                                    sourceHash = storedHash,
                                     destSize = item.destSize,
                                     destLastModifiedAtBackup = item.destLastModified,
                                     backedUpAt = System.currentTimeMillis()
@@ -1191,7 +1347,9 @@ class SyncBridgeEngine(private val appContext: Context) {
                                     ?: created.getRootFolderName()
                                 persistHashCacheEntriesAsync(DeviceRole.RECEIVER, pipelineRootKey, folderLabel, cacheEntries)
                             }
-                            rxPipeline?.forgetVerifiedHashes(writtenBatch.map { it.relativePath })
+                            if (!isStaging) {
+                                rxPipeline?.forgetVerifiedHashes(writtenBatch.map { it.relativePath })
+                            }
                             val tid = writtenBatch.firstOrNull()?.transferId ?: currentTransferId
                             if (writtenBatch.size == 1) {
                                 val one = writtenBatch[0]
@@ -1497,6 +1655,18 @@ class SyncBridgeEngine(private val appContext: Context) {
                     put("totalBytes", totalBytes)
                 })
                 sendLocalTree()
+                val isExtSd = activeEngine.isExternalRemovableStorage()
+                val sp = stagingManager.getSpaceSnapshot(forceRefresh = true)
+                _uiState.update {
+                    it.copy(
+                        isExternalSdDest = isExtSd,
+                        internalFreeBytes = sp.freeInternalBytes,
+                        stagingQuotaBytes = sp.effectiveQuotaBytes
+                    )
+                }
+                if (currentRole == DeviceRole.RECEIVER) {
+                    stagingManager.resumeIfPending(activeEngine, rootKey)
+                }
                 duplicateScanJob = scope.launch { scanDuplicateCandidatesAsync(activeEngine, hydratedFiles, myGen) }
                 maybeTriggerAutoTransfer()
             } catch (t: Throwable) {
@@ -2604,6 +2774,7 @@ class SyncBridgeEngine(private val appContext: Context) {
         val tid = currentTransferId
         txPipeline?.cancel()
         rxPipeline?.reset("")
+        stagingManager.cancelAndCleanup()
         SyncForegroundService.stop(appContext)
         sendControlJson(JSONObject().apply {
             put("type", "sync:cancel")
@@ -2702,8 +2873,19 @@ class SyncBridgeEngine(private val appContext: Context) {
                     put("requestId", reqId)
                     put("items", itemsArr)
                 })
+                lastVerifyProgressAtMs = System.currentTimeMillis()
                 try {
-                    val res = verifyFuture.get(120, TimeUnit.SECONDS)
+                    var res: Triple<List<String>, Int, List<String>>? = null
+                    while (res == null) {
+                        try {
+                            res = verifyFuture.get(15, TimeUnit.SECONDS)
+                        } catch (_: java.util.concurrent.TimeoutException) {
+                            val idleSinceProgress = System.currentTimeMillis() - lastVerifyProgressAtMs
+                            if (idleSinceProgress >= 180_000L) {
+                                throw java.util.concurrent.TimeoutException("Verify progress stalled for ${idleSinceProgress / 1000L}s")
+                            }
+                        }
+                    }
                     verifiedCount = res.first.size
                     failedCount = res.second
                     failedPaths = res.third
@@ -3476,18 +3658,40 @@ class SyncBridgeEngine(private val appContext: Context) {
                 receiverHashMismatchRetryCount.set(0)
                 rxPipeline?.startTransfer(tid)
                 val totalToCopy = obj.optInt("totalFilesToCopy", 0)
+                val engine = safEngine
+                val mode = _uiState.value.options.stagingMode
+                val isExtSd = engine?.isExternalRemovableStorage() == true
+                val wantStaging = totalToCopy > 0 && engine != null && when (mode) {
+                    StagingMode.ALWAYS -> true
+                    StagingMode.OFF -> false
+                    StagingMode.AUTO -> isExtSd
+                }
+                activeTransferUsedStaging = if (wantStaging && engine != null) {
+                    stagingManager.beginTransfer(tid, activeTreeUri?.toString() ?: "", engine)
+                } else {
+                    stagingManager.endStagingSessionForDirectMode()
+                    false
+                }
                 if (totalToCopy > 0) {
-                    SyncForegroundService.startOrUpdate(appContext, "ダイレクト書込パイプライン稼働中")
+                    SyncForegroundService.startOrUpdate(
+                        appContext,
+                        if (activeTransferUsedStaging) "内蔵メモリ高速受信 + 裏SD書込中" else "書込パイプライン稼働中"
+                    )
                 }
                 val candidateCnt = if (obj.has("candidateFiles")) obj.optInt("candidateFiles", 0) else obj.optInt("totalFilesScanned", 0)
                 val skipped = obj.optInt("skippedFiles", 0)
                 val totalBytes = obj.optLong("totalBytesToCopy", 0L)
-                appendLog(LogLevel.INFO, "sync", "受信先で転送受信を開始しました: 候補 ${candidateCnt}件 / 実コピー予定 ${totalToCopy}件 / スキップ ${skipped}件")
+                appendLog(
+                    LogLevel.INFO,
+                    "sync",
+                    "受信先で転送受信を開始しました: 候補 ${candidateCnt}件 / 実コピー予定 ${totalToCopy}件 / スキップ ${skipped}件 (${if (activeTransferUsedStaging) "2段ステージング" else "直接書込・完了後一括検証"})"
+                )
                 _uiState.update {
                     it.copy(
                         isBusy = true,
+                        isExternalSdDest = isExtSd,
                         progressPhase = "transferring",
-                        phase = "受信中",
+                        phase = if (activeTransferUsedStaging) "内蔵メモリへ高速受信中" else "受信中",
                         totalFilesToCopy = totalToCopy,
                         candidateFiles = candidateCnt,
                         completedFiles = 0,
@@ -3673,8 +3877,26 @@ class SyncBridgeEngine(private val appContext: Context) {
                 scope.launch { performPostWriteShaVerification(tid, reqId, items) }
             }
 
+            "sync:verify-progress" -> {
+                lastReceiverHeartbeatAtMs = System.currentTimeMillis()
+                lastVerifyProgressAtMs = System.currentTimeMillis()
+                val done = obj.optInt("done", 0)
+                val total = obj.optInt("total", 0)
+                val active = obj.optString("activePath", "")
+                if (total > 0) {
+                    _uiState.update {
+                        it.copy(
+                            progressPhase = "verifying",
+                            phase = "SD一括SHA検証中 ($done/$total)",
+                            activeFilePath = active.ifEmpty { it.activeFilePath }
+                        )
+                    }
+                }
+            }
+
             "sync:verify-result" -> {
                 lastReceiverHeartbeatAtMs = System.currentTimeMillis()
+                lastVerifyProgressAtMs = System.currentTimeMillis()
                 val reqId = obj.optString("requestId")
                 val verified = obj.optJSONArray("verifiedPaths") ?: JSONArray()
                 val failed = obj.optJSONArray("failedItems") ?: JSONArray()
@@ -3698,7 +3920,12 @@ class SyncBridgeEngine(private val appContext: Context) {
                         destManifest[me.relativePath] = me
                     }
                 }
-                if (engine != null) {
+                if (activeTransferUsedStaging) {
+                    stagingManager.sealTransfer(currentTransferId)
+                    activeTransferUsedStaging = false
+                }
+                val stillCommitting = stagingManager.hasPendingWork()
+                if (!stillCommitting && engine != null) {
                     scope.launch {
                         try {
                             engine.writeManifest(destManifest)
@@ -3707,7 +3934,11 @@ class SyncBridgeEngine(private val appContext: Context) {
                         }
                     }
                 }
-                SyncForegroundService.stop(appContext)
+                if (!stillCommitting) {
+                    SyncForegroundService.stop(appContext)
+                } else {
+                    SyncForegroundService.startOrUpdate(appContext, "受信完了 — バックグラウンドでSDカード保存中...")
+                }
                 val completedAt = System.currentTimeMillis()
                 finalizeTransferStats(completedAt)
                 val state = _uiState.value
@@ -3800,6 +4031,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             "sync:cancel" -> {
                 txPipeline?.cancel()
                 rxPipeline?.reset("")
+                stagingManager.cancelAndCleanup()
                 SyncForegroundService.stop(appContext)
                 finalizeTransferStats(System.currentTimeMillis())
                 if (_uiState.value.role == DeviceRole.RECEIVER && receiverWrittenPaths.isNotEmpty()) {
@@ -4129,12 +4361,20 @@ class SyncBridgeEngine(private val appContext: Context) {
             val tasks = ArrayList<JSONObject>(total)
             for (i in 0 until total) tasks.add(items.getJSONObject(i))
 
-            val workers = total.coerceIn(1, 2)
+            val isStagingVerify = activeTransferUsedStaging || stagingManager.isStagingActive()
+            // Strictly 1 worker for sequential post-copy SD readback (zero seek thrashing!).
+            val workers = 1
             val pool = Executors.newFixedThreadPool(workers) { r ->
                 Thread(r, "SyncBridge-ShaVerify").apply { isDaemon = true }
             }
             val nextIdx = AtomicInteger(0)
+            val doneCounter = AtomicInteger(0)
+            val lastProgressSentAt = AtomicLong(System.currentTimeMillis())
             val latch = CountDownLatch(workers)
+
+            if (!isStagingVerify) {
+                appendLog(LogLevel.INFO, "sync", "全件コピー完了 — SDカード一括SHA-256検証を逐次実行します (${total}件)")
+            }
 
             for (w in 0 until workers) {
                 pool.execute {
@@ -4147,10 +4387,15 @@ class SyncBridgeEngine(private val appContext: Context) {
                             val expectedSize = it.optLong("expectedSize", 0L)
                             val expectedHash = it.optString("expectedHash", "")
                             try {
-                                val cached = rxPipeline?.consumeVerifiedHash(relPath)
-                                    ?: localFilesByPath[relPath]
-                                        ?.takeIf { !it.hash.isNullOrEmpty() && it.size == expectedSize }
-                                        ?.let { it.size to it.hash!! }
+                                val cached = if (isStagingVerify) {
+                                    // Instant confirmation from inline SHA on fast internal flash!
+                                    rxPipeline?.consumeVerifiedHash(relPath)
+                                        ?: localFilesByPath[relPath]
+                                            ?.takeIf { !it.hash.isNullOrEmpty() && it.size == expectedSize }
+                                            ?.let { it.size to it.hash!! }
+                                } else {
+                                    null
+                                }
                                 val (actualSize, actualHash) = if (cached != null) {
                                     cached
                                 } else {
@@ -4159,31 +4404,35 @@ class SyncBridgeEngine(private val appContext: Context) {
                                 if (actualSize == expectedSize && (expectedHash.isEmpty() || expectedHash == actualHash)) {
                                     verifiedList.add(relPath)
                                     val pending = pendingWritten[relPath]
-                                    if (pending != null) {
-                                        destManifest[relPath] = pending.copy(sourceHash = actualHash)
-                                    }
-                                    pendingWritten.remove(relPath)
-                                    val mtime = localFilesByPath[relPath]?.lastModified
-                                        ?: pending?.destLastModifiedAtBackup
-                                        ?: engine.getFileLastModified(relPath)
-                                    localFilesByPath[relPath] = FileEntryMeta(relPath, actualSize, mtime, actualHash)
-                                    if (actualHash.isNotEmpty()) {
-                                        verifiedCacheUpdates.add(
-                                            HashCacheEntryInput(
-                                                relativePath = relPath,
-                                                size = actualSize,
-                                                lastModified = mtime,
-                                                sha256 = actualHash
+                                    if (!isStagingVerify) {
+                                        if (pending != null) {
+                                            destManifest[relPath] = pending.copy(sourceHash = actualHash)
+                                        }
+                                        pendingWritten.remove(relPath)
+                                        val mtime = localFilesByPath[relPath]?.lastModified
+                                            ?: pending?.destLastModifiedAtBackup
+                                            ?: System.currentTimeMillis()
+                                        localFilesByPath[relPath] = FileEntryMeta(relPath, actualSize, mtime, actualHash)
+                                        if (actualHash.isNotEmpty()) {
+                                            verifiedCacheUpdates.add(
+                                                HashCacheEntryInput(
+                                                    relativePath = relPath,
+                                                    size = actualSize,
+                                                    lastModified = mtime,
+                                                    sha256 = actualHash
+                                                )
                                             )
-                                        )
+                                        }
                                     }
                                 } else {
-                                    engine.deleteRelativeFile(relPath)
-                                    destManifest.remove(relPath)
-                                    pendingWritten.remove(relPath)
-                                    localFilesByPath.remove(relPath)
-                                    receiverWrittenPaths.remove(relPath)
-                                    failedCacheDeletes.add(relPath)
+                                    if (!isStagingVerify) {
+                                        engine.deleteRelativeFile(relPath)
+                                        destManifest.remove(relPath)
+                                        pendingWritten.remove(relPath)
+                                        localFilesByPath.remove(relPath)
+                                        receiverWrittenPaths.remove(relPath)
+                                        failedCacheDeletes.add(relPath)
+                                    }
                                     failedList.add(JSONObject().apply {
                                         put("relativePath", relPath)
                                         put("reason", "SHA-256 またはサイズ不一致")
@@ -4192,15 +4441,37 @@ class SyncBridgeEngine(private val appContext: Context) {
                                     })
                                 }
                             } catch (t: Throwable) {
-                                try { engine.deleteRelativeFile(relPath) } catch (_: Throwable) {}
-                                destManifest.remove(relPath)
-                                localFilesByPath.remove(relPath)
-                                receiverWrittenPaths.remove(relPath)
-                                failedCacheDeletes.add(relPath)
+                                if (!isStagingVerify) {
+                                    try { engine.deleteRelativeFile(relPath) } catch (_: Throwable) {}
+                                    destManifest.remove(relPath)
+                                    localFilesByPath.remove(relPath)
+                                    receiverWrittenPaths.remove(relPath)
+                                    failedCacheDeletes.add(relPath)
+                                }
                                 failedList.add(JSONObject().apply {
                                     put("relativePath", relPath)
                                     put("reason", t.message ?: "検証失敗")
                                     put("expectedSize", expectedSize)
+                                })
+                            }
+                            val done = doneCounter.incrementAndGet()
+                            val nowP = System.currentTimeMillis()
+                            val prevP = lastProgressSentAt.get()
+                            if (!isStagingVerify && (nowP - prevP >= 2500L || done == total) && lastProgressSentAt.compareAndSet(prevP, nowP)) {
+                                _uiState.update { st ->
+                                    st.copy(
+                                        progressPhase = "verifying",
+                                        phase = "SD一括SHA検証中 ($done/$total)",
+                                        activeFilePath = relPath
+                                    )
+                                }
+                                sendControlJson(JSONObject().apply {
+                                    put("type", "sync:verify-progress")
+                                    put("transferId", transferId)
+                                    put("requestId", requestId)
+                                    put("done", done)
+                                    put("total", total)
+                                    put("activePath", relPath)
                                 })
                             }
                         }
@@ -4500,6 +4771,21 @@ class SyncBridgeEngine(private val appContext: Context) {
             for (pt in state.transferStats) put(pt.toWebJson())
         })
         root.put("options", state.options.toWebJson())
+        root.put("stagingStatus", JSONObject().apply {
+            put("isExternalSdDest", state.isExternalSdDest)
+            put("active", state.stagingActive)
+            put("phase", state.stagingPhase)
+            put("totalFiles", state.stagingTotalFiles)
+            put("committedFiles", state.stagingCommittedFiles)
+            put("verifiedFiles", state.stagingVerifiedFiles)
+            put("failedFiles", state.stagingFailedFiles)
+            put("pendingFiles", state.stagingPendingFiles)
+            put("usedBytes", state.stagingUsedBytes)
+            put("quotaBytes", state.stagingQuotaBytes)
+            put("internalFreeBytes", state.internalFreeBytes)
+            put("commitSpeedBps", state.stagingCommitSpeedBps)
+            put("activePath", state.stagingActivePath)
+        })
         root.put("copyResultModal", state.copyResult?.toWebJson() ?: JSONObject.NULL)
         root.put("startupPermRecord", state.startupPermRecord?.toWebJson() ?: JSONObject.NULL)
         root.put("startupPermDialogNeeded", state.startupPermDialogNeeded)
@@ -4527,6 +4813,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             try { txPipeline?.shutdown() } catch (_: Throwable) {}
             try { rxPipeline?.shutdown() } catch (_: Throwable) {}
         }
+        try { stagingManager.shutdown() } catch (_: Throwable) {}
         laneManager.disconnect()
         p2pControlWs?.close(1000, "destroy")
         controlWs?.close(1000, "destroy")

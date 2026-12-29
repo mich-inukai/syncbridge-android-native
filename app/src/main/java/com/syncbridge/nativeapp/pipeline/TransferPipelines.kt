@@ -11,6 +11,7 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
 import okio.ByteString.Companion.toByteString
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.security.MessageDigest
@@ -270,6 +271,7 @@ data class SenderStallSnapshot(
 class ReceiverWritePipeline(
     private val safEngine: StorageSafEngine,
     private val bufferPool: DirectBufferPool,
+    private val stagingManager: InternalStagingManager? = null,
     private val onFlowControl: (usedBytes: Long, capacityBytes: Long, paused: Boolean) -> Unit,
     private val onFilesWrittenBatch: (List<WrittenFileInfo>) -> Unit,
     private val onHashMismatch: (transferId: String, relativePath: String, expectedHash: String, actualHash: String) -> Unit,
@@ -818,21 +820,24 @@ class ReceiverWritePipeline(
             stagedFiles += incomingFiles.size
             hasDeadlockRiskLocked()
         }
-        val heapHigh = isHeapPressureHigh(0.78)
-        val heapCritical = isHeapPressureHigh(0.92)
+        val heapHigh = isHeapPressureHigh(0.86)
+        val heapCritical = isHeapPressureHigh(0.94)
+        val stagingQuotaFull = stagingManager?.isQuotaExceeded() == true
+        val stagingCanResume = stagingManager?.shouldResumeAfterQuota() != false
         if (heapHigh) {
             bufferPool.trimIdle(4L * 1024L * 1024L)
         }
 
         val nextPaused = when {
+            stagingQuotaFull -> true
             // Unblock sender whenever the writer is waiting for a missing chunk or completely idle,
-            // unless JVM heap is truly critical (>= 92%). Prevents permanent paused=true deadlock.
+            // unless JVM heap is truly critical (>= 94%) or staging quota is full.
             deadlockNeedsChunk &&
                 !heapCritical &&
                 used < WRITE_HARD_SAFETY_CAP_BYTES + 32L * 1024L * 1024L &&
                 stagedFiles < WRITE_PAUSE_MAX_FILES * 2 -> false
             !prev && (heapHigh || used >= WRITE_PAUSE_THRESHOLD_BYTES || stagedFiles >= WRITE_PAUSE_MAX_FILES) -> true
-            prev && !isHeapPressureHigh(0.70) && used <= WRITE_RESUME_THRESHOLD_BYTES && stagedFiles <= WRITE_RESUME_MAX_FILES -> false
+            prev && stagingCanResume && !isHeapPressureHigh(0.74) && used <= WRITE_RESUME_THRESHOLD_BYTES && stagedFiles <= WRITE_RESUME_MAX_FILES -> false
             else -> prev
         }
         writePaused.set(nextPaused)
@@ -954,10 +959,95 @@ class ReceiverWritePipeline(
         }
     }
 
+    private fun finalizeWrittenFileInline(
+        transferId: String,
+        relativePath: String,
+        expectedSize: Long,
+        expectedHash: String?,
+        effectiveMtime: Long,
+        inlineShaHex: String,
+        stagedFile: File?
+    ) {
+        val hashOk = expectedHash.isNullOrEmpty() || inlineShaHex == expectedHash
+        if (!hashOk) {
+            verifiedWrittenHashes.remove(relativePath)
+            if (stagedFile != null) {
+                stagingManager?.deleteTempFileQuietly(stagedFile)
+            } else {
+                try {
+                    safEngine.deleteRelativeFile(relativePath)
+                } catch (_: Throwable) {
+                }
+            }
+            onHashMismatch(transferId, relativePath, expectedHash ?: "", inlineShaHex)
+            return
+        }
+
+        if (stagedFile != null && stagingManager != null) {
+            // Fast 2-stage path: file landed safely on internal flash (UFS) & passed inline SHA.
+            // Store hash so sender gets instant verification ACK while background thread commits to SD.
+            if (verifiedWrittenHashes.size < 32768) {
+                verifiedWrittenHashes[relativePath] = expectedSize to inlineShaHex
+            }
+            stagingManager.markStaged(
+                transferId = transferId,
+                relativePath = relativePath,
+                stagedFile = stagedFile,
+                expectedSize = expectedSize,
+                lastModified = effectiveMtime,
+                verifiedHash = inlineShaHex
+            )
+        } else {
+            // Direct SD write path: do NOT read back from SD card here (avoids R/W contention!).
+            // If staging mode was active (huge single-file fallback), register it for batch SD verify.
+            if (stagingManager?.isStagingActive() == true) {
+                if (verifiedWrittenHashes.size < 32768) {
+                    verifiedWrittenHashes[relativePath] = expectedSize to inlineShaHex
+                }
+                stagingManager.markDirectCommitted(
+                    transferId = transferId,
+                    relativePath = relativePath,
+                    expectedSize = expectedSize,
+                    lastModified = effectiveMtime,
+                    expectedHash = inlineShaHex
+                )
+            } else {
+                // Direct-only mode: leave verifiedWrittenHashes empty so post-copy sequential
+                // batch SHA-256 verification reads each SD file once after ALL writes finish.
+                verifiedWrittenHashes.remove(relativePath)
+            }
+        }
+
+        queueWrittenInfo(
+            WrittenFileInfo(
+                transferId = transferId,
+                relativePath = relativePath,
+                destSize = expectedSize,
+                destLastModified = effectiveMtime,
+                sourceHash = inlineShaHex
+            ),
+            flushNow = stage2Queue.isEmpty()
+        )
+    }
+
     private fun runWriterLoop() {
         var openStreamHandle: AutoCloseable? = null
         var openStreamChannel: FileChannel? = null
         var openStreamKey: String? = null
+        var openStreamStagedFile: File? = null
+        var openStreamDigest: MessageDigest? = null
+
+        fun closeOpenStream() {
+            try {
+                openStreamHandle?.close()
+            } catch (_: Throwable) {
+            }
+            openStreamHandle = null
+            openStreamChannel = null
+            openStreamKey = null
+            openStreamStagedFile = null
+            openStreamDigest = null
+        }
 
         try {
             while (running.get() && !shutDown.get()) {
@@ -965,13 +1055,9 @@ class ReceiverWritePipeline(
                     val job = stage2Queue.poll(60, TimeUnit.MILLISECONDS)
                     if (job == null) {
                         if (openStreamKey != null && synchronized(stage1Lock) { activeStreamingKey != openStreamKey }) {
-                            try {
-                                openStreamHandle?.close()
-                            } catch (_: Throwable) {
-                            }
-                            openStreamHandle = null
-                            openStreamChannel = null
-                            openStreamKey = null
+                            val orphanedStaged = openStreamStagedFile
+                            closeOpenStream()
+                            stagingManager?.deleteTempFileQuietly(orphanedStaged)
                         }
                         flushPendingWrittenBatch()
                         val nowIdle = System.currentTimeMillis()
@@ -982,7 +1068,7 @@ class ReceiverWritePipeline(
                                 incomingFiles.isNotEmpty()
                             }
                             if (shouldReEmit && activeTransferId.isNotEmpty()) {
-                                if (isHeapPressureHigh(0.76)) {
+                                if (isHeapPressureHigh(0.84)) {
                                     bufferPool.trimIdle(4L * 1024L * 1024L)
                                 }
                                 emitFlowControl(force = true)
@@ -992,23 +1078,47 @@ class ReceiverWritePipeline(
                     }
                     when (job) {
                         is WriteJob.CompleteFile -> {
+                            var tempFile: File? = null
                             try {
-                                val (handle, channel) = safEngine.openWriteChannel(job.relativePath)
-                                handle.use {
-                                    while (job.buffer.buffer.hasRemaining()) {
-                                        channel.write(job.buffer.buffer)
-                                    }
+                                val useStaging = stagingManager?.canStageSingleFile(job.totalBytes) == true
+                                val digest = MessageDigest.getInstance("SHA-256")
+                                val dupForSha = job.buffer.buffer.slice()
+                                if (dupForSha.hasRemaining()) {
+                                    digest.update(dupForSha)
                                 }
-                                val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                val inlineShaHex = StorageSafEngine.bytesToHex(digest.digest())
+
+                                val effectiveMtime: Long
+                                if (useStaging && stagingManager != null) {
+                                    val (sf, handle, channel) = stagingManager.openStagingWriteChannel(job.transferId, job.relativePath)
+                                    tempFile = sf
+                                    handle.use {
+                                        while (job.buffer.buffer.hasRemaining()) {
+                                            channel.write(job.buffer.buffer)
+                                        }
+                                    }
+                                    effectiveMtime = job.lastModified.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                } else {
+                                    val (handle, channel) = safEngine.openWriteChannel(job.relativePath)
+                                    handle.use {
+                                        while (job.buffer.buffer.hasRemaining()) {
+                                            channel.write(job.buffer.buffer)
+                                        }
+                                    }
+                                    effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                }
                                 recordWrittenBytes(job.totalBytes, job.relativePath, forceEmit = stage2Queue.isEmpty())
-                                enqueueHotVerify(
+                                finalizeWrittenFileInline(
                                     transferId = job.transferId,
                                     relativePath = job.relativePath,
                                     expectedSize = job.totalBytes,
                                     expectedHash = job.sourceHash,
-                                    effectiveMtime = effectiveMtime
+                                    effectiveMtime = effectiveMtime,
+                                    inlineShaHex = inlineShaHex,
+                                    stagedFile = tempFile
                                 )
                             } catch (t: Throwable) {
+                                stagingManager?.deleteTempFileQuietly(tempFile)
                                 onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "書き込み失敗"}")
                             } finally {
                                 job.buffer.release()
@@ -1019,19 +1129,27 @@ class ReceiverWritePipeline(
 
                         is WriteJob.StreamStart -> {
                             failedStreamKeys.remove(job.fileKey)
+                            val prevStaged = openStreamStagedFile
+                            closeOpenStream()
+                            stagingManager?.deleteTempFileQuietly(prevStaged)
                             try {
-                                openStreamHandle?.close()
-                            } catch (_: Throwable) {
-                            }
-                            openStreamHandle = null
-                            openStreamChannel = null
-                            openStreamKey = null
-                            try {
-                                val (h, ch) = safEngine.openWriteChannel(job.relativePath)
-                                openStreamHandle = h
-                                openStreamChannel = ch
+                                val useStaging = stagingManager?.canStageSingleFile(job.totalSize) == true
+                                if (useStaging && stagingManager != null) {
+                                    val (sf, h, ch) = stagingManager.openStagingWriteChannel(job.transferId, job.relativePath)
+                                    openStreamStagedFile = sf
+                                    openStreamHandle = h
+                                    openStreamChannel = ch
+                                } else {
+                                    val (h, ch) = safEngine.openWriteChannel(job.relativePath)
+                                    openStreamStagedFile = null
+                                    openStreamHandle = h
+                                    openStreamChannel = ch
+                                }
+                                openStreamDigest = MessageDigest.getInstance("SHA-256")
                                 openStreamKey = job.fileKey
                             } catch (t: Throwable) {
+                                stagingManager?.deleteTempFileQuietly(openStreamStagedFile)
+                                closeOpenStream()
                                 failedStreamKeys.add(job.fileKey)
                                 onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ストリーム作成失敗"}")
                             }
@@ -1040,48 +1158,56 @@ class ReceiverWritePipeline(
                         is WriteJob.StreamBlock -> {
                             try {
                                 val ch = if (openStreamKey == job.fileKey) openStreamChannel else null
+                                val digest = if (openStreamKey == job.fileKey) openStreamDigest else null
                                 val streamFailed = failedStreamKeys.contains(job.fileKey)
                                 if (ch != null) {
+                                    val dupForSha = job.buffer.buffer.slice()
+                                    if (digest != null && dupForSha.hasRemaining()) {
+                                        digest.update(dupForSha)
+                                    }
                                     while (job.buffer.buffer.hasRemaining()) {
                                         ch.write(job.buffer.buffer)
                                     }
                                     recordWrittenBytes(job.blockBytes, job.relativePath, forceEmit = job.isLast || stage2Queue.isEmpty())
                                 }
                                 if (job.isLast) {
-                                    try {
-                                        openStreamHandle?.close()
+                                    val finishedStaged = openStreamStagedFile
+                                    val finishedHex = try {
+                                        digest?.let { StorageSafEngine.bytesToHex(it.digest()) } ?: ""
                                     } catch (_: Throwable) {
+                                        ""
                                     }
-                                    openStreamHandle = null
-                                    openStreamChannel = null
-                                    openStreamKey = null
+                                    closeOpenStream()
                                     writerWaitingForStreamChunk.set(false)
                                     if (streamFailed || ch == null) {
+                                        stagingManager?.deleteTempFileQuietly(finishedStaged)
                                         failedStreamKeys.remove(job.fileKey)
                                         if (!streamFailed) {
                                             onError(job.relativePath, "ストリーム書き込み先ハンドルが閉じていました")
                                         }
                                     } else {
-                                        val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
-                                        enqueueHotVerify(
+                                        val effectiveMtime = if (finishedStaged != null) {
+                                            job.lastModified.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                        } else {
+                                            safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                        }
+                                        finalizeWrittenFileInline(
                                             transferId = job.transferId,
                                             relativePath = job.relativePath,
                                             expectedSize = job.totalFileSize,
                                             expectedHash = job.sourceHash,
-                                            effectiveMtime = effectiveMtime
+                                            effectiveMtime = effectiveMtime,
+                                            inlineShaHex = finishedHex,
+                                            stagedFile = finishedStaged
                                         )
                                     }
                                 } else {
                                     writerWaitingForStreamChunk.set(stage2Queue.isEmpty())
                                 }
                             } catch (t: Throwable) {
-                                try {
-                                    openStreamHandle?.close()
-                                } catch (_: Throwable) {
-                                }
-                                openStreamHandle = null
-                                openStreamChannel = null
-                                openStreamKey = null
+                                val errStaged = openStreamStagedFile
+                                closeOpenStream()
+                                stagingManager?.deleteTempFileQuietly(errStaged)
                                 failedStreamKeys.add(job.fileKey)
                                 onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ブロック書き込み失敗"}")
                             } finally {
@@ -1109,10 +1235,9 @@ class ReceiverWritePipeline(
                 flushPendingWrittenBatch()
             } catch (_: Throwable) {
             }
-            try {
-                openStreamHandle?.close()
-            } catch (_: Throwable) {
-            }
+            val leftover = openStreamStagedFile
+            closeOpenStream()
+            stagingManager?.deleteTempFileQuietly(leftover)
         }
     }
 

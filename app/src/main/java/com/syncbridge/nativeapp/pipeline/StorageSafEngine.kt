@@ -43,8 +43,8 @@ class StorageSafEngine(
     companion object {
         private const val DIR_MIME = DocumentsContract.Document.MIME_TYPE_DIR
         private const val MANIFEST_NAME = ".syncbridge-manifest.json"
-        private const val MAX_DIR_CACHE_ENTRIES = 4096
-        private const val MAX_FILE_CACHE_ENTRIES = 8192
+        private const val MAX_DIR_CACHE_ENTRIES = 8192
+        private const val MAX_FILE_CACHE_ENTRIES = 32768
 
         private val SCAN_PROJECTION = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -98,11 +98,15 @@ class StorageSafEngine(
         }
     }
 
-    private val fileIdCache = object : LinkedHashMap<String, String>(1024, 0.75f, true) {
+    private val fileIdCache = object : LinkedHashMap<String, String>(4096, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
             return size > MAX_FILE_CACHE_ENTRIES
         }
     }
+
+    // Tracks directories whose full child listing has already been loaded into fileIdCache/dirIdCache,
+    // avoiding O(N) Binder cursor scans (findChildDocId) when creating brand-new files.
+    private val scannedParentDirs = HashSet<String>()
 
     init {
         synchronized(dirCacheLock) {
@@ -115,6 +119,22 @@ class StorageSafEngine(
     private fun getCachedFileId(key: String): String? = synchronized(fileCacheLock) { fileIdCache[key] }
     private fun putCachedFileId(key: String, id: String) = synchronized(fileCacheLock) { fileIdCache[key] = id }
     private fun removeCachedFileId(key: String) = synchronized(fileCacheLock) { fileIdCache.remove(key) }
+    private fun markParentDirScanned(parentKey: String) = synchronized(fileCacheLock) {
+        if (fileIdCache.size < MAX_FILE_CACHE_ENTRIES - 128) {
+            scannedParentDirs.add(parentKey)
+        }
+    }
+    private fun isParentDirScanned(parentKey: String): Boolean = synchronized(fileCacheLock) {
+        scannedParentDirs.contains(parentKey)
+    }
+
+    fun isExternalRemovableStorage(): Boolean {
+        if (rootDocId.isEmpty()) return false
+        val colon = rootDocId.indexOf(':')
+        if (colon < 0) return false
+        val volume = rootDocId.substring(0, colon)
+        return volume.isNotEmpty() && !volume.equals("primary", ignoreCase = true)
+    }
 
     fun matchesTreeAndMode(uri: Uri, expectedAllFilesAccess: Boolean): Boolean {
         if (treeUri != uri) return false
@@ -134,6 +154,7 @@ class StorageSafEngine(
         }
         synchronized(fileCacheLock) {
             fileIdCache.clear()
+            scannedParentDirs.clear()
         }
     }
 
@@ -340,6 +361,7 @@ class StorageSafEngine(
         }
         synchronized(fileCacheLock) {
             fileIdCache.clear()
+            scannedParentDirs.clear()
         }
 
         val results = ArrayList<FileEntryMeta>(1024)
@@ -388,6 +410,7 @@ class StorageSafEngine(
                         }
                     }
                 }
+                markParentDirScanned(prefix)
             } catch (_: Throwable) {
                 // Skip individual unreadable subfolders or transient DocumentProvider errors
             }
@@ -451,6 +474,7 @@ class StorageSafEngine(
                     ?: throw IllegalStateException("フォルダ作成に失敗しました: $key")
                 val createdId = DocumentsContract.getDocumentId(createdUri)
                 putCachedDirId(key, createdId)
+                markParentDirScanned(key)
                 currentDocId = createdId
             }
             return currentDocId
@@ -508,10 +532,16 @@ class StorageSafEngine(
         val parts = relativePath.split('/').filter { it.isNotEmpty() }
         require(parts.isNotEmpty()) { "無効な相対パス: $relativePath" }
         val fileName = parts.last()
-        val parentDocId = ensureParentDirDocId(parts.dropLast(1))
+        val parentSegments = parts.dropLast(1)
+        val parentKey = parentSegments.joinToString("/")
+        val parentDocId = ensureParentDirDocId(parentSegments)
 
-        val existingDocId = getCachedFileId(relativePath) ?: findChildDocId(parentDocId, fileName)
-            ?.takeIf { it.second != DIR_MIME }?.first
+        val cachedExisting = getCachedFileId(relativePath)
+        val existingDocId = cachedExisting ?: if (!isParentDirScanned(parentKey)) {
+            findChildDocId(parentDocId, fileName)?.takeIf { it.second != DIR_MIME }?.first
+        } else {
+            null
+        }
 
         val targetDocId = if (existingDocId != null) {
             putCachedFileId(relativePath, existingDocId)
@@ -598,6 +628,53 @@ class StorageSafEngine(
             }
         }
         return handle to channel
+    }
+
+    /**
+     * Streams a staged file from fast internal storage directly into the destination file
+     * sequentially using a reusable Direct ByteBuffer. Returns (bytesWritten, effectiveLastModifiedMs).
+     */
+    fun writeFromLocalFile(
+        relativePath: String,
+        sourceFile: File,
+        pool: DirectBufferPool,
+        lastModifiedMs: Long,
+        onBytes: ((Long) -> Unit)? = null,
+        isCancelled: () -> Boolean = { false }
+    ): Pair<Long, Long> {
+        val (outHandle, outChannel) = openWriteChannel(relativePath)
+        var totalWritten = 0L
+        outHandle.use {
+            val srcSize = sourceFile.length().coerceAtLeast(0L)
+            if (srcSize > 0L) {
+                val cap = srcSize.coerceIn(16L * 1024L, 1024L * 1024L).toInt()
+                val pooled = pool.acquire(cap)
+                try {
+                    val buf = pooled.buffer
+                    FileInputStream(sourceFile).use { fis ->
+                        val inCh = fis.channel
+                        while (!isCancelled()) {
+                            buf.clear()
+                            val n = inCh.read(buf)
+                            if (n <= 0) break
+                            buf.flip()
+                            while (buf.hasRemaining()) {
+                                outChannel.write(buf)
+                            }
+                            totalWritten += n
+                            onBytes?.invoke(n.toLong())
+                        }
+                    }
+                    if (isCancelled()) {
+                        throw java.util.concurrent.CancellationException("SD commit cancelled")
+                    }
+                } finally {
+                    pooled.release()
+                }
+            }
+        }
+        val effectiveMtime = preserveLastModified(relativePath, lastModifiedMs)
+        return totalWritten to effectiveMtime
     }
 
     fun preserveLastModified(relativePath: String, lastModifiedMs: Long): Long {

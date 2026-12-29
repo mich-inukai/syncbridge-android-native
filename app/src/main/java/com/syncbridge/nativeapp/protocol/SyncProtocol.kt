@@ -150,15 +150,31 @@ data class PeerInfo(
     }
 }
 
+enum class StagingMode(val wireValue: String, val labelJa: String) {
+    AUTO("auto", "自動（外付けSDのみ）"),
+    ALWAYS("always", "常に使う"),
+    OFF("off", "使わない（直接書込）");
+
+    companion object {
+        fun fromWire(value: String?): StagingMode = when (value?.lowercase()) {
+            "always" -> ALWAYS
+            "off" -> OFF
+            else -> AUTO
+        }
+    }
+}
+
 data class SyncOptions(
     val deleteRemoved: Boolean = false,
     val verifyHashOnMtimeMismatch: Boolean = true,
-    val skipHiddenFiles: Boolean = true
+    val skipHiddenFiles: Boolean = true,
+    val stagingMode: StagingMode = StagingMode.AUTO
 ) {
     fun toWebJson(): JSONObject = JSONObject().apply {
         put("deleteRemoved", deleteRemoved)
         put("verifyHashOnMtimeMismatch", verifyHashOnMtimeMismatch)
         put("skipHiddenFiles", skipHiddenFiles)
+        put("stagingMode", stagingMode.wireValue)
     }
 }
 

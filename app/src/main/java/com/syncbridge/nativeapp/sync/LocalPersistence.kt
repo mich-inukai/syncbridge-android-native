@@ -8,6 +8,7 @@ import com.syncbridge.nativeapp.protocol.DeviceRole
 import com.syncbridge.nativeapp.protocol.DiagnosticLogEntry
 import com.syncbridge.nativeapp.protocol.LogLevel
 import com.syncbridge.nativeapp.protocol.SavedFolderProfile
+import com.syncbridge.nativeapp.protocol.StagingMode
 import com.syncbridge.nativeapp.protocol.SyncOptions
 import com.syncbridge.nativeapp.protocol.SyncRecord
 import org.json.JSONArray
@@ -100,7 +101,8 @@ class LocalPersistence(private val context: Context) {
     fun getSyncOptions(): SyncOptions = SyncOptions(
         deleteRemoved = prefs.getBoolean("opt_delete_removed", false),
         verifyHashOnMtimeMismatch = prefs.getBoolean("opt_verify_hash", true),
-        skipHiddenFiles = prefs.getBoolean("opt_skip_hidden", true)
+        skipHiddenFiles = prefs.getBoolean("opt_skip_hidden", true),
+        stagingMode = StagingMode.fromWire(prefs.getString("opt_staging_mode", StagingMode.AUTO.wireValue))
     )
 
     fun saveSyncOptions(options: SyncOptions) {
@@ -108,6 +110,7 @@ class LocalPersistence(private val context: Context) {
             .putBoolean("opt_delete_removed", options.deleteRemoved)
             .putBoolean("opt_verify_hash", options.verifyHashOnMtimeMismatch)
             .putBoolean("opt_skip_hidden", options.skipHiddenFiles)
+            .putString("opt_staging_mode", options.stagingMode.wireValue)
             .apply()
     }
 
