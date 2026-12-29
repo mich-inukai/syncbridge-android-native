@@ -4180,7 +4180,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                     try {
                         val hasAll = StorageSafEngine.hasAllFilesAccess(appContext)
                         val roots = StorageVolumeBrowser.listMountedRoots(appContext)
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:list-storage-roots-ack")
                             put("requestId", requestId)
                             put("ok", true)
@@ -4190,7 +4190,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                             })
                         })
                     } catch (t: Throwable) {
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:list-storage-roots-ack")
                             put("requestId", requestId)
                             put("ok", false)
@@ -4217,7 +4217,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 scope.launch {
                     try {
                         val folders = StorageVolumeBrowser.listChildFolders(appContext, rootId, relPath)
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:list-storage-children-ack")
                             put("requestId", requestId)
                             put("ok", true)
@@ -4228,7 +4228,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                             })
                         })
                     } catch (t: Throwable) {
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:list-storage-children-ack")
                             put("requestId", requestId)
                             put("ok", false)
@@ -4249,7 +4249,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 scope.launch {
                     try {
                         val createdRel = StorageVolumeBrowser.createFolder(appContext, rootId, parentPath, name)
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:create-storage-dir-ack")
                             put("requestId", requestId)
                             put("ok", true)
@@ -4257,7 +4257,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                             put("relativePath", createdRel)
                         })
                     } catch (t: Throwable) {
-                        sendControl(JSONObject().apply {
+                        sendControlJson(JSONObject().apply {
                             put("type", "sync:create-storage-dir-ack")
                             put("requestId", requestId)
                             put("ok", false)
@@ -5994,7 +5994,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }.toString())
             return
         }
-        sendControl(JSONObject().apply {
+        sendControlJson(JSONObject().apply {
             put("type", "sync:list-storage-roots")
             put("requestId", requestId)
         })
@@ -6014,7 +6014,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }.toString())
             return
         }
-        sendControl(JSONObject().apply {
+        sendControlJson(JSONObject().apply {
             put("type", "sync:list-storage-children")
             put("requestId", requestId)
             put("rootId", rootId)
@@ -6034,7 +6034,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }.toString())
             return
         }
-        sendControl(JSONObject().apply {
+        sendControlJson(JSONObject().apply {
             put("type", "sync:create-storage-dir")
             put("requestId", requestId)
             put("rootId", rootId)
@@ -6061,7 +6061,7 @@ class SyncBridgeEngine(private val appContext: Context) {
     fun requestRemoteStorageSwitch(rootId: String, relativePath: String) {
         val state = _uiState.value
         if (state.sessionId == null || state.partnerPeer == null) return
-        sendControl(JSONObject().apply {
+        sendControlJson(JSONObject().apply {
             put("type", "sync:switch-storage-root")
             put("rootId", rootId.trim().ifEmpty { "primary" })
             put("relativePath", StorageVolumeBrowser.sanitizeRelativePath(relativePath))
