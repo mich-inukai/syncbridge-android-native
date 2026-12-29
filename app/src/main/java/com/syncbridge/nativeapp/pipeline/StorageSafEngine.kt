@@ -197,6 +197,46 @@ class StorageSafEngine(
         return cur
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolvePhysicalFileBestEffort(relativePath: String): File? {
+        resolveDirectChildFile(relativePath)?.let { return it }
+        if (rootDocId.isEmpty()) return null
+        if (treeUri.authority != "com.android.externalstorage.documents") return null
+        val colon = rootDocId.indexOf(':')
+        if (colon < 0) return null
+        val volume = rootDocId.substring(0, colon)
+        val subPath = rootDocId.substring(colon + 1).trimStart('/')
+        val baseDir: File = if (volume.equals("primary", ignoreCase = true)) {
+            Environment.getExternalStorageDirectory()
+        } else {
+            File("/storage", volume)
+        }
+        var cur = if (subPath.isEmpty()) baseDir else File(baseDir, subPath)
+        val parts = relativePath.split('/').filter { it.isNotEmpty() && it != "." && it != ".." }
+        if (parts.isEmpty()) return null
+        for (p in parts) {
+            cur = File(cur, p)
+        }
+        return cur
+    }
+
+    fun extractMediaCaptureTimeMs(relativePath: String): Long? {
+        if (!MediaTimestampExtractor.isMediaFile(relativePath)) return null
+        val directTarget = resolveDirectChildFile(relativePath)
+        if (directTarget != null && directTarget.exists() && directTarget.isFile) {
+            return MediaTimestampExtractor.extractFromFile(relativePath, directTarget)
+        }
+        val docId = resolveExistingFileDocId(relativePath) ?: return null
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        return try {
+            contentResolver.openFileDescriptor(docUri, "r")?.use { pfd ->
+                MediaTimestampExtractor.extractFromPfd(relativePath, pfd)
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun getRootFolderName(): String {
         directRootDir?.let { dir ->
             val n = try { dir.name } catch (_: Throwable) { null }
@@ -678,17 +718,17 @@ class StorageSafEngine(
     }
 
     fun preserveLastModified(relativePath: String, lastModifiedMs: Long): Long {
-        if (lastModifiedMs <= 0L) return System.currentTimeMillis()
-        val directTarget = resolveDirectChildFile(relativePath)
-        if (directTarget != null && directTarget.exists()) {
+        if (lastModifiedMs <= 0L) return getFileLastModified(relativePath)
+        val target = resolvePhysicalFileBestEffort(relativePath)
+        if (target != null && target.exists()) {
             try {
-                if (directTarget.setLastModified(lastModifiedMs)) {
-                    return lastModifiedMs
-                }
+                target.setLastModified(lastModifiedMs)
             } catch (_: Throwable) {
             }
+            val actual = try { target.lastModified() } catch (_: Throwable) { 0L }
+            if (actual > 0L) return actual
         }
-        return System.currentTimeMillis()
+        return getFileLastModified(relativePath)
     }
 
     fun getFileLastModified(relativePath: String, fallbackMs: Long = System.currentTimeMillis()): Long {

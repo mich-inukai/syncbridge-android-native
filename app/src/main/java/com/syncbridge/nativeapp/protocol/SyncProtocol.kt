@@ -168,13 +168,17 @@ data class SyncOptions(
     val deleteRemoved: Boolean = false,
     val verifyHashOnMtimeMismatch: Boolean = true,
     val skipHiddenFiles: Boolean = true,
-    val stagingMode: StagingMode = StagingMode.AUTO
+    val stagingMode: StagingMode = StagingMode.AUTO,
+    val preserveTimestamp: Boolean = true,
+    val preferMediaCaptureTimestamp: Boolean = true
 ) {
     fun toWebJson(): JSONObject = JSONObject().apply {
         put("deleteRemoved", deleteRemoved)
         put("verifyHashOnMtimeMismatch", verifyHashOnMtimeMismatch)
         put("skipHiddenFiles", skipHiddenFiles)
         put("stagingMode", stagingMode.wireValue)
+        put("preserveTimestamp", preserveTimestamp)
+        put("preferMediaCaptureTimestamp", preferMediaCaptureTimestamp)
     }
 }
 

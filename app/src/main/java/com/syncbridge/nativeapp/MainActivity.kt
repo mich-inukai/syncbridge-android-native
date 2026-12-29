@@ -585,6 +585,11 @@ class MainActivity : ComponentActivity() {
         }
 
         @JavascriptInterface
+        fun requestRemoteFolderSwitch(folderName: String) {
+            engine.requestRemoteFolderSwitch(folderName)
+        }
+
+        @JavascriptInterface
         fun grantStartupAccess(withFolderPicker: Boolean) {
             engine.markStartupStorageGranted()
             runOnUiThread {
@@ -651,6 +656,16 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun deleteDestFilesJson(pathsJson: String): String =
             engine.deleteDestFilesJson(pathsJson)
+
+        @JavascriptInterface
+        fun startLocalDuplicateScanJson(policyJson: String, autoDelete: Boolean) {
+            engine.startLocalDuplicateScanJson(policyJson, autoDelete)
+        }
+
+        @JavascriptInterface
+        fun deleteLocalDuplicateFilesJson(pathsJson: String) {
+            engine.deleteLocalDuplicateFilesJson(pathsJson)
+        }
 
         @JavascriptInterface
         fun openOrDownloadDestFile(relativePath: String) {

@@ -102,7 +102,9 @@ class LocalPersistence(private val context: Context) {
         deleteRemoved = prefs.getBoolean("opt_delete_removed", false),
         verifyHashOnMtimeMismatch = prefs.getBoolean("opt_verify_hash", true),
         skipHiddenFiles = prefs.getBoolean("opt_skip_hidden", true),
-        stagingMode = StagingMode.fromWire(prefs.getString("opt_staging_mode", StagingMode.AUTO.wireValue))
+        stagingMode = StagingMode.fromWire(prefs.getString("opt_staging_mode", StagingMode.AUTO.wireValue)),
+        preserveTimestamp = prefs.getBoolean("opt_preserve_timestamp", true),
+        preferMediaCaptureTimestamp = prefs.getBoolean("opt_prefer_media_capture_ts", true)
     )
 
     fun saveSyncOptions(options: SyncOptions) {
@@ -111,6 +113,8 @@ class LocalPersistence(private val context: Context) {
             .putBoolean("opt_verify_hash", options.verifyHashOnMtimeMismatch)
             .putBoolean("opt_skip_hidden", options.skipHiddenFiles)
             .putString("opt_staging_mode", options.stagingMode.wireValue)
+            .putBoolean("opt_preserve_timestamp", options.preserveTimestamp)
+            .putBoolean("opt_prefer_media_capture_ts", options.preferMediaCaptureTimestamp)
             .apply()
     }
 

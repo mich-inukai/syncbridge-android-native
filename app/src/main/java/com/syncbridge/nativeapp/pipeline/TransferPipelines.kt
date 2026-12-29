@@ -272,6 +272,8 @@ class ReceiverWritePipeline(
     private val safEngine: StorageSafEngine,
     private val bufferPool: DirectBufferPool,
     private val stagingManager: InternalStagingManager? = null,
+    private val preserveTimestampProvider: () -> Boolean = { true },
+    private val preferCaptureTimestampProvider: () -> Boolean = { true },
     private val onFlowControl: (usedBytes: Long, capacityBytes: Long, paused: Boolean) -> Unit,
     private val onFilesWrittenBatch: (List<WrittenFileInfo>) -> Unit,
     private val onHashMismatch: (transferId: String, relativePath: String, expectedHash: String, actualHash: String) -> Unit,
@@ -1087,6 +1089,15 @@ class ReceiverWritePipeline(
                                     digest.update(dupForSha)
                                 }
                                 val inlineShaHex = StorageSafEngine.bytesToHex(digest.digest())
+                                val preserveTs = preserveTimestampProvider()
+                                val preferCapture = preferCaptureTimestampProvider()
+                                var inMemoryCaptureMs: Long? = null
+                                if (!useStaging && preferCapture && MediaTimestampExtractor.isImageFile(job.relativePath) && job.totalBytes in 64L..(4L * 1024L * 1024L)) {
+                                    val sliceForExif = job.buffer.buffer.slice()
+                                    val exifBytes = ByteArray(sliceForExif.remaining())
+                                    sliceForExif.get(exifBytes)
+                                    inMemoryCaptureMs = MediaTimestampExtractor.extractImageFromBytes(job.relativePath, exifBytes)
+                                }
 
                                 val effectiveMtime: Long
                                 if (useStaging && stagingManager != null) {
@@ -1097,7 +1108,21 @@ class ReceiverWritePipeline(
                                             channel.write(job.buffer.buffer)
                                         }
                                     }
-                                    effectiveMtime = job.lastModified.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                    val captureMs = if (preferCapture && MediaTimestampExtractor.isMediaFile(job.relativePath)) {
+                                        MediaTimestampExtractor.extractFromFile(job.relativePath, sf)
+                                    } else {
+                                        null
+                                    }
+                                    val targetMs = MediaTimestampExtractor.resolveTargetTimestampMs(
+                                        sourceLastModifiedMs = job.lastModified,
+                                        captureTimestampMs = captureMs,
+                                        preserveTimestamp = preserveTs,
+                                        preferCaptureTimestamp = preferCapture
+                                    )
+                                    if (targetMs > 0L) {
+                                        try { sf.setLastModified(targetMs) } catch (_: Throwable) {}
+                                    }
+                                    effectiveMtime = if (targetMs > 0L) targetMs else System.currentTimeMillis()
                                 } else {
                                     val (handle, channel) = safEngine.openWriteChannel(job.relativePath)
                                     handle.use {
@@ -1105,7 +1130,22 @@ class ReceiverWritePipeline(
                                             channel.write(job.buffer.buffer)
                                         }
                                     }
-                                    effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                    val captureMs = when {
+                                        !preferCapture || !MediaTimestampExtractor.isMediaFile(job.relativePath) -> null
+                                        inMemoryCaptureMs != null -> inMemoryCaptureMs
+                                        else -> safEngine.extractMediaCaptureTimeMs(job.relativePath)
+                                    }
+                                    val targetMs = MediaTimestampExtractor.resolveTargetTimestampMs(
+                                        sourceLastModifiedMs = job.lastModified,
+                                        captureTimestampMs = captureMs,
+                                        preserveTimestamp = preserveTs,
+                                        preferCaptureTimestamp = preferCapture
+                                    )
+                                    effectiveMtime = if (targetMs > 0L) {
+                                        safEngine.preserveLastModified(job.relativePath, targetMs)
+                                    } else {
+                                        safEngine.getFileLastModified(job.relativePath)
+                                    }
                                 }
                                 recordWrittenBytes(job.totalBytes, job.relativePath, forceEmit = stage2Queue.isEmpty())
                                 finalizeWrittenFileInline(
@@ -1186,10 +1226,43 @@ class ReceiverWritePipeline(
                                             onError(job.relativePath, "ストリーム書き込み先ハンドルが閉じていました")
                                         }
                                     } else {
+                                        val preserveTs = preserveTimestampProvider()
+                                        val preferCapture = preferCaptureTimestampProvider()
                                         val effectiveMtime = if (finishedStaged != null) {
-                                            job.lastModified.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                            val captureMs = if (preferCapture && MediaTimestampExtractor.isMediaFile(job.relativePath)) {
+                                                MediaTimestampExtractor.extractFromFile(job.relativePath, finishedStaged)
+                                            } else {
+                                                null
+                                            }
+                                            val targetMs = MediaTimestampExtractor.resolveTargetTimestampMs(
+                                                sourceLastModifiedMs = job.lastModified,
+                                                captureTimestampMs = captureMs,
+                                                preserveTimestamp = preserveTs,
+                                                preferCaptureTimestamp = preferCapture
+                                            )
+                                            if (targetMs > 0L) {
+                                                try { finishedStaged.setLastModified(targetMs) } catch (_: Throwable) {}
+                                                targetMs
+                                            } else {
+                                                System.currentTimeMillis()
+                                            }
                                         } else {
-                                            safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                            val captureMs = if (preferCapture && MediaTimestampExtractor.isMediaFile(job.relativePath)) {
+                                                safEngine.extractMediaCaptureTimeMs(job.relativePath)
+                                            } else {
+                                                null
+                                            }
+                                            val targetMs = MediaTimestampExtractor.resolveTargetTimestampMs(
+                                                sourceLastModifiedMs = job.lastModified,
+                                                captureTimestampMs = captureMs,
+                                                preserveTimestamp = preserveTs,
+                                                preferCaptureTimestamp = preferCapture
+                                            )
+                                            if (targetMs > 0L) {
+                                                safEngine.preserveLastModified(job.relativePath, targetMs)
+                                            } else {
+                                                safEngine.getFileLastModified(job.relativePath)
+                                            }
                                         }
                                         finalizeWrittenFileInline(
                                             transferId = job.transferId,
