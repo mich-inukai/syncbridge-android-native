@@ -812,7 +812,10 @@ class SyncBridgeEngine(private val appContext: Context) {
 
     fun setRole(roleWire: String) {
         val nextRole = DeviceRole.fromWire(roleWire)
-        if (_uiState.value.role == nextRole) return
+        if (_uiState.value.role == nextRole) {
+            sendPeerUpdate()
+            return
+        }
         persistence.saveRole(nextRole)
         _uiState.update {
             it.copy(
@@ -823,7 +826,11 @@ class SyncBridgeEngine(private val appContext: Context) {
             )
         }
         sendPeerUpdate()
-        restoreRoleProfileIfPermitted(nextRole)
+        if (activeTreeUri == null) {
+            restoreRoleProfileIfPermitted(nextRole)
+        } else {
+            sendLocalTree()
+        }
     }
 
     fun swapRoles() {
@@ -839,7 +846,11 @@ class SyncBridgeEngine(private val appContext: Context) {
         }
         sendPeerUpdate()
         appendLog(LogLevel.INFO, "sync", "役割を ${nextRole.wireValue} へ切り替えました")
-        restoreRoleProfileIfPermitted(nextRole)
+        if (activeTreeUri == null) {
+            restoreRoleProfileIfPermitted(nextRole)
+        } else {
+            sendLocalTree()
+        }
     }
 
     private fun restoreRoleProfileIfPermitted(targetRole: DeviceRole) {
@@ -2887,7 +2898,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                     val p = PeerInfo.fromJson(arr.getJSONObject(i), transport)
                     if (p.id == selfId) selfPeer = p else partner = p
                 }
-                if (selfPeer != null && selfPeer.role != _uiState.value.role) {
+                val roleChanged = selfPeer != null && selfPeer.role != _uiState.value.role
+                if (roleChanged && selfPeer != null) {
                     persistence.saveRole(selfPeer.role)
                 }
                 if (partner != null) {
@@ -2907,6 +2919,10 @@ class SyncBridgeEngine(private val appContext: Context) {
                     )
                 }
                 p2pNode.updateSelfState(buildSelfBeaconState())
+                if (roleChanged && activeTreeUri != null) {
+                    sendPeerUpdate()
+                    sendLocalTree()
+                }
                 if (sessionId != previousSessionId || laneManager.openLaneCount() == 0) {
                     val laneBase = if (fromP2p) {
                         val h = activeP2pTargetHost ?: partner?.host ?: ""
@@ -2943,11 +2959,21 @@ class SyncBridgeEngine(private val appContext: Context) {
                     fileCount = nextCount,
                     totalBytes = nextBytes
                 )
+                val shouldFlipSelf = nextRole == _uiState.value.role
+                val nextSelfRole = if (shouldFlipSelf) nextRole.toggled() else _uiState.value.role
+                if (shouldFlipSelf) {
+                    persistence.saveRole(nextSelfRole)
+                }
                 _uiState.update {
                     it.copy(
+                        role = nextSelfRole,
                         partnerPeer = updatedPartner,
                         remoteFolderName = updatedPartner.folderName ?: it.remoteFolderName
                     )
+                }
+                if (shouldFlipSelf) {
+                    sendPeerUpdate()
+                    sendLocalTree()
                 }
                 maybeTriggerAutoTransfer()
             }
@@ -3022,11 +3048,17 @@ class SyncBridgeEngine(private val appContext: Context) {
             }
 
             "sync:trigger-diff" -> {
-                if (_uiState.value.role == DeviceRole.SENDER) previewDiff()
+                if (_uiState.value.role == DeviceRole.SENDER) {
+                    val triggerScope = parseSyncScope(obj.optJSONObject("scope")?.toString())
+                    previewDiff(triggerScope)
+                }
             }
 
             "sync:trigger-copy" -> {
-                if (_uiState.value.role == DeviceRole.SENDER) startSync(manual = true)
+                if (_uiState.value.role == DeviceRole.SENDER) {
+                    val triggerScope = parseSyncScope(obj.optJSONObject("scope")?.toString())
+                    startSync(scopeOverride = triggerScope, manual = true)
+                }
             }
 
             "sync:request-dest-index" -> {
