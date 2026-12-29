@@ -76,7 +76,15 @@ class DataLaneManager(
 
     fun connect(baseWsUrl: String, sessionId: String, deviceId: String) {
         disconnect()
-        val cleanBase = baseWsUrl.trimEnd('/')
+        val cleanBase = baseWsUrl.trim().trimEnd('/')
+        if (!(cleanBase.startsWith("ws://") || cleanBase.startsWith("wss://")) ||
+            cleanBase.endsWith("://") ||
+            cleanBase.endsWith(":0") ||
+            cleanBase.contains("://:")
+        ) {
+            onLog("データレーン接続スキップ: 無効なURL ($cleanBase)")
+            return
+        }
         for (idx in 0 until LANE_COUNT) {
             laneSentBytes[idx].set(0L)
             laneWinBytes[idx].set(0L)
@@ -84,32 +92,41 @@ class DataLaneManager(
             laneWinStartMs[idx].set(System.currentTimeMillis())
             laneLastSendAtMs[idx].set(0L)
             val url = "$cleanBase/ws-data?sessionId=$sessionId&deviceId=$deviceId&lane=$idx"
-            val req = Request.Builder().url(url).build()
-            val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
-                override fun onOpen(webSocket: WebSocket, response: Response) {
-                    laneOpen[idx].set(true)
-                }
+            try {
+                val req = Request.Builder().url(url).build()
+                val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        laneOpen[idx].set(true)
+                    }
 
-                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                    onInboundFrame(idx, bytes.toByteArray())
-                }
+                    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                        try {
+                            onInboundFrame(idx, bytes.toByteArray())
+                        } catch (t: Throwable) {
+                            onLog("データレーン #$idx フレーム処理例外: ${t.message ?: t.javaClass.simpleName}")
+                        }
+                    }
 
-                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                    laneOpen[idx].set(false)
-                    webSocket.close(1000, null)
-                }
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        laneOpen[idx].set(false)
+                        webSocket.close(1000, null)
+                    }
 
-                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                    laneOpen[idx].set(false)
-                }
+                    override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                        laneOpen[idx].set(false)
+                    }
 
-                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    laneOpen[idx].set(false)
-                    onLog("データレーン #$idx エラー: ${t.message ?: "unknown"}")
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                        laneOpen[idx].set(false)
+                        onLog("データレーン #$idx エラー: ${t.message ?: "unknown"}")
+                    }
+                })
+                synchronized(laneLock) {
+                    lanes[idx] = ws
                 }
-            })
-            synchronized(laneLock) {
-                lanes[idx] = ws
+            } catch (t: Throwable) {
+                laneOpen[idx].set(false)
+                onLog("データレーン #$idx 接続初期化エラー: ${t.message ?: t.javaClass.simpleName}")
             }
         }
     }

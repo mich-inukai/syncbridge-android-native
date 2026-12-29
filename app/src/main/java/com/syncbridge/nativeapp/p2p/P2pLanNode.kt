@@ -364,7 +364,7 @@ class P2pLanNode(
         }
     }
 
-    fun getLocalIpv4Address(): String? = cachedLocalIp
+    fun getLocalIpv4Address(): String? = cachedLocalIp ?: refreshCachedLocalIp()
 
     private fun refreshCachedLocalIp(): String? {
         val ip = try {
@@ -783,9 +783,9 @@ class P2pLanNode(
             }
             "announce" -> {
                 val port = obj.optInt("wsPort", 0)
-                val advertisedHost = obj.optString("host", "").takeIf { it.isNotEmpty() }
+                val advertisedHost = cleanIpAddress(obj.optString("host", ""))
                 val host = packetIp ?: advertisedHost
-                if (host.isNullOrEmpty() || port <= 0) return
+                if (host.isNullOrEmpty() || port !in 1..65535) return
 
                 val peer = PeerInfo(
                     id = incomingPeerId.ifEmpty { "p2p:$incomingDeviceId" },
@@ -1005,7 +1005,9 @@ class P2pLanNode(
     private fun cleanIpAddress(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
         val noZone = raw.substringBefore('%').trim()
-        if (noZone == "127.0.0.1" || noZone == "::1") return null
+        if (noZone.isEmpty() || noZone == "127.0.0.1" || noZone == "::1" || noZone == "0.0.0.0") return null
+        // Reject IPv6 addresses (e.g. fe80::...) so ws://$host:$port URLs never fail with IllegalArgumentException
+        if (noZone.contains(':')) return null
         return noZone
     }
 

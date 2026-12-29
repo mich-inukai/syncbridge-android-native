@@ -242,7 +242,14 @@ class SyncBridgeEngine(private val appContext: Context) {
     private val suppressedAutoPairDevices = ConcurrentHashMap.newKeySet<String>()
     private val autoVerifyAttemptedAt = ConcurrentHashMap<String, Long>()
     private val duplicateWarnedAt = ConcurrentHashMap<String, Long>()
+    private val p2pPeerFirstSeenAt = ConcurrentHashMap<String, Long>()
+    private val p2pSessionLock = Any()
+    private val p2pClientAttemptGen = AtomicLong(0L)
     private val relayConnecting = AtomicBoolean(false)
+    @Volatile
+    private var lastTreeSentKey: String = ""
+    @Volatile
+    private var lastTreeSentAtMs: Long = 0L
 
     @Volatile
     private var lastRelayErrorLogAt = 0L
@@ -813,7 +820,7 @@ class SyncBridgeEngine(private val appContext: Context) {
     fun setRole(roleWire: String) {
         val nextRole = DeviceRole.fromWire(roleWire)
         if (_uiState.value.role == nextRole) {
-            sendPeerUpdate()
+            sendPeerUpdate(forcePartnerFlip = true)
             return
         }
         persistence.saveRole(nextRole)
@@ -825,7 +832,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 receiverDuplicateGroups = emptyList()
             )
         }
-        sendPeerUpdate()
+        sendPeerUpdate(forcePartnerFlip = true)
         if (activeTreeUri == null) {
             restoreRoleProfileIfPermitted(nextRole)
         } else {
@@ -844,7 +851,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 receiverDuplicateGroups = emptyList()
             )
         }
-        sendPeerUpdate()
+        sendPeerUpdate(forcePartnerFlip = true)
         appendLog(LogLevel.INFO, "sync", "役割を ${nextRole.wireValue} へ切り替えました")
         if (activeTreeUri == null) {
             restoreRoleProfileIfPermitted(nextRole)
@@ -890,6 +897,13 @@ class SyncBridgeEngine(private val appContext: Context) {
         }
     }
 
+    private fun isValidWsHostPort(host: String?, port: Int?): Boolean {
+        if (host.isNullOrBlank() || port == null || port !in 1..65535) return false
+        val trimmed = host.trim()
+        if (trimmed.contains(':') || trimmed.contains('/') || trimmed.contains(' ')) return false
+        return trimmed != "0.0.0.0" && trimmed != "127.0.0.1"
+    }
+
     fun connect(silentIfOffline: Boolean = false) {
         if (!_uiState.value.relayEnabled) return
         val server = _uiState.value.serverUrl.trim()
@@ -898,47 +912,62 @@ class SyncBridgeEngine(private val appContext: Context) {
 
         controlWs?.close(1000, "reconnect")
         val wsUrl = "${toWsBase(server)}/ws"
+        if (!(wsUrl.startsWith("ws://") || wsUrl.startsWith("wss://"))) {
+            relayConnecting.set(false)
+            if (!silentIfOffline) {
+                appendLog(LogLevel.WARN, "ws", "中継サーバーURLが無効です: $wsUrl")
+            }
+            return
+        }
         if (!silentIfOffline) {
             appendLog(LogLevel.INFO, "ws", "中継サーバーへ接続中: $wsUrl")
         }
-        val req = Request.Builder().url(wsUrl).build()
-        controlWs = httpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                relayConnecting.set(false)
-                _uiState.update { it.copy(wsConnected = true, pairError = null) }
-                appendLog(LogLevel.SUCCESS, "ws", "中継チャネル (/ws) に接続しました")
-                sendAnnounce()
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleControlJson(text, fromP2p = false, p2pConnId = null)
-            }
-
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                relayConnecting.set(false)
-                _uiState.update { it.copy(wsConnected = false) }
-                webSocket.close(1000, null)
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                relayConnecting.set(false)
-                _uiState.update { it.copy(wsConnected = false) }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                relayConnecting.set(false)
-                _uiState.update { it.copy(wsConnected = false) }
-                val now = System.currentTimeMillis()
-                if (!silentIfOffline || now - lastRelayErrorLogAt > 60_000L) {
-                    lastRelayErrorLogAt = now
-                    appendLog(
-                        LogLevel.WARN,
-                        "ws",
-                        "中継サーバー未接続 (同一Wi-FiのP2P LAN検出は継続稼働中): ${t.message ?: "offline"}"
-                    )
+        try {
+            val req = Request.Builder().url(wsUrl).build()
+            controlWs = httpClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    relayConnecting.set(false)
+                    _uiState.update { it.copy(wsConnected = true, pairError = null) }
+                    appendLog(LogLevel.SUCCESS, "ws", "中継チャネル (/ws) に接続しました")
+                    sendAnnounce()
                 }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    handleControlJson(text, fromP2p = false, p2pConnId = null)
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    relayConnecting.set(false)
+                    _uiState.update { it.copy(wsConnected = false) }
+                    webSocket.close(1000, null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    relayConnecting.set(false)
+                    _uiState.update { it.copy(wsConnected = false) }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    relayConnecting.set(false)
+                    _uiState.update { it.copy(wsConnected = false) }
+                    val now = System.currentTimeMillis()
+                    if (!silentIfOffline || now - lastRelayErrorLogAt > 60_000L) {
+                        lastRelayErrorLogAt = now
+                        appendLog(
+                            LogLevel.WARN,
+                            "ws",
+                            "中継サーバー未接続 (同一Wi-FiのP2P LAN検出は継続稼働中): ${t.message ?: "offline"}"
+                        )
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            relayConnecting.set(false)
+            _uiState.update { it.copy(wsConnected = false) }
+            if (!silentIfOffline) {
+                appendLog(LogLevel.WARN, "ws", "中継サーバー接続初期化エラー: ${t.message ?: t.javaClass.simpleName}")
             }
-        })
+        }
     }
 
     fun refreshDiscovery() {
@@ -1787,12 +1816,23 @@ class SyncBridgeEngine(private val appContext: Context) {
                 continue
             }
 
+            if (peer.transport == PeerTransport.P2P_LAN) {
+                if (!isValidWsHostPort(peer.host, peer.port)) continue
+                val firstSeen = p2pPeerFirstSeenAt.putIfAbsent(peer.id, now) ?: now
+                // Deterministic tie-breaker: let the lexicographically smaller deviceId initiate first
+                // to avoid simultaneous mutual P2P connect collisions on startup.
+                val peerDevId = peer.deviceId
+                if (peerDevId != null && peerDevId.isNotEmpty() && deviceId > peerDevId && now - firstSeen < 4_000L) {
+                    continue
+                }
+            }
+
             val attemptKey = "${peer.id}::$partnerName"
             val lastAttempt = autoVerifyAttemptedAt[attemptKey] ?: 0L
             if (now - lastAttempt < 10_000L) continue
             autoVerifyAttemptedAt[attemptKey] = now
 
-            if (peer.transport == PeerTransport.P2P_LAN && !peer.host.isNullOrEmpty() && peer.port != null) {
+            if (peer.transport == PeerTransport.P2P_LAN && isValidWsHostPort(peer.host, peer.port)) {
                 initiateP2pClientConnection(peer, isAutoConnect = true)
             } else if (state.relayEnabled && state.wsConnected) {
                 controlWs?.send(JSONObject().apply {
@@ -1811,7 +1851,7 @@ class SyncBridgeEngine(private val appContext: Context) {
         if (target != null) {
             suppressedAutoPairDevices.remove(target.deviceName.trim())
         }
-        if (target != null && target.transport == PeerTransport.P2P_LAN && !target.host.isNullOrEmpty() && target.port != null) {
+        if (target != null && target.transport == PeerTransport.P2P_LAN && isValidWsHostPort(target.host, target.port)) {
             initiateP2pClientConnection(target, isAutoConnect = false)
             return
         }
@@ -1835,13 +1875,35 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun initiateP2pClientConnection(peer: PeerInfo, isAutoConnect: Boolean) {
-        val host = peer.host ?: return
-        val port = peer.port ?: return
-        p2pControlWs?.close(1000, "reconnect")
-        p2pControlWs = null
-        activeP2pTargetHost = host
-        activeP2pTargetPort = port
-        activeControlTransport = ActiveControlTransport.P2P_CLIENT
+        val host = peer.host?.trim()
+        val port = peer.port
+        if (!isValidWsHostPort(host, port)) {
+            if (!isAutoConnect) {
+                _uiState.update { it.copy(pairError = "相手端末のIPアドレス情報が無効です ($host:$port)") }
+            }
+            appendLog(LogLevel.WARN, "p2p", "P2P接続スキップ: 無効な接続先 ($host:$port)")
+            return
+        }
+        val validHost = host!!
+        val validPort = port!!
+
+        val prevWs: WebSocket?
+        val attemptId: Long
+        synchronized(p2pSessionLock) {
+            if (_uiState.value.sessionId != null || activeControlTransport == ActiveControlTransport.P2P_HOST) {
+                return
+            }
+            attemptId = p2pClientAttemptGen.incrementAndGet()
+            prevWs = p2pControlWs
+            p2pControlWs = null
+            activeP2pTargetHost = validHost
+            activeP2pTargetPort = validPort
+            activeControlTransport = ActiveControlTransport.P2P_CLIENT
+        }
+        try {
+            prevWs?.close(1000, "reconnect")
+        } catch (_: Throwable) {
+        }
 
         if (!isAutoConnect) {
             _uiState.update {
@@ -1852,63 +1914,123 @@ class SyncBridgeEngine(private val appContext: Context) {
                     pairError = null
                 )
             }
-            appendLog(LogLevel.INFO, "p2p", "P2P直接接続を要求中: ${peer.deviceName} ($host:$port)")
+            appendLog(LogLevel.INFO, "p2p", "P2P直接接続を要求中: ${peer.deviceName} ($validHost:$validPort)")
         } else {
-            appendLog(LogLevel.INFO, "p2p", "カップリング済み端末へP2P自動接続を試行: ${peer.deviceName} ($host:$port)")
+            appendLog(LogLevel.INFO, "p2p", "カップリング済み端末へP2P自動接続を試行: ${peer.deviceName} ($validHost:$validPort)")
         }
 
-        val req = Request.Builder().url("ws://$host:$port/ws").build()
-        p2pControlWs = httpClient.newWebSocket(req, object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                val hello = JSONObject().apply {
-                    put("type", "p2p:hello")
-                    put(
-                        "peer",
-                        buildSelfPeerInfo(
-                            PeerTransport.P2P_LAN,
-                            p2pNode.getLocalIpv4Address(),
-                            p2pNode.listeningPort
-                        ).toJson()
-                    )
-                    put("pairMode", if (isAutoConnect) "auto" else "manual")
-                    put("selfDeviceName", _uiState.value.deviceName.trim())
-                    put("expectedPartnerName", peer.deviceName.trim())
+        try {
+            val req = Request.Builder().url("ws://$validHost:$validPort/ws").build()
+            val ws = httpClient.newWebSocket(req, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val isCurrent = synchronized(p2pSessionLock) {
+                        if (p2pClientAttemptGen.get() == attemptId && activeControlTransport == ActiveControlTransport.P2P_CLIENT) {
+                            p2pControlWs = webSocket
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!isCurrent) {
+                        webSocket.close(1000, "superseded")
+                        return
+                    }
+                    try {
+                        val hello = JSONObject().apply {
+                            put("type", "p2p:hello")
+                            put(
+                                "peer",
+                                buildSelfPeerInfo(
+                                    PeerTransport.P2P_LAN,
+                                    p2pNode.getLocalIpv4Address(),
+                                    p2pNode.listeningPort
+                                ).toJson()
+                            )
+                            put("pairMode", if (isAutoConnect) "auto" else "manual")
+                            put("selfDeviceName", _uiState.value.deviceName.trim())
+                            put("expectedPartnerName", peer.deviceName.trim())
+                        }
+                        webSocket.send(hello.toString())
+                    } catch (t: Throwable) {
+                        appendLog(LogLevel.ERROR, "p2p", "P2P挨拶送信エラー: ${t.message ?: t.javaClass.simpleName}")
+                    }
                 }
-                webSocket.send(hello.toString())
-            }
 
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                handleControlJson(text, fromP2p = true, p2pConnId = null)
-            }
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (p2pClientAttemptGen.get() != attemptId || activeControlTransport != ActiveControlTransport.P2P_CLIENT) return
+                    handleControlJson(text, fromP2p = true, p2pConnId = null)
+                }
 
-            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-                webSocket.close(1000, null)
-                handleP2pClientDisconnected()
-            }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                    handleP2pClientDisconnected(attemptId)
+                }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                handleP2pClientDisconnected()
-            }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    handleP2pClientDisconnected(attemptId)
+                }
 
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                val wasPaired = _uiState.value.sessionId != null && _uiState.value.transportMode == PeerTransport.P2P_LAN
-                handleP2pClientDisconnected()
-                if (!isAutoConnect || wasPaired) {
-                    _uiState.update {
-                        it.copy(pairError = "P2P直接接続エラー: ${t.message ?: "接続失敗"}")
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val isCurrent = p2pClientAttemptGen.get() == attemptId && activeControlTransport == ActiveControlTransport.P2P_CLIENT
+                    val wasPaired = isCurrent && _uiState.value.sessionId != null && _uiState.value.transportMode == PeerTransport.P2P_LAN
+                    handleP2pClientDisconnected(attemptId)
+                    if (isCurrent && (!isAutoConnect || wasPaired)) {
+                        _uiState.update {
+                            it.copy(pairError = "P2P直接接続エラー: ${t.message ?: "接続失敗"}")
+                        }
+                    }
+                }
+            })
+            synchronized(p2pSessionLock) {
+                if (p2pClientAttemptGen.get() == attemptId && activeControlTransport == ActiveControlTransport.P2P_CLIENT) {
+                    p2pControlWs = ws
+                } else {
+                    try {
+                        ws.close(1000, "superseded")
+                    } catch (_: Throwable) {
                     }
                 }
             }
-        })
+        } catch (t: Throwable) {
+            synchronized(p2pSessionLock) {
+                if (p2pClientAttemptGen.get() == attemptId && activeControlTransport == ActiveControlTransport.P2P_CLIENT) {
+                    p2pClientAttemptGen.incrementAndGet()
+                    p2pControlWs = null
+                    activeControlTransport = ActiveControlTransport.NONE
+                    activeP2pTargetHost = null
+                    activeP2pTargetPort = null
+                }
+            }
+            if (!isAutoConnect) {
+                _uiState.update {
+                    it.copy(
+                        outgoingRequestId = null,
+                        outgoingTargetPeer = null,
+                        outgoingTargetName = null,
+                        pairError = "P2P接続初期化エラー: ${t.message ?: t.javaClass.simpleName}"
+                    )
+                }
+            }
+            appendLog(LogLevel.ERROR, "p2p", "P2P接続初期化エラー: ${t.message ?: t.javaClass.simpleName}")
+        }
     }
 
-    private fun handleP2pClientDisconnected() {
-        val wasP2pClient = activeControlTransport == ActiveControlTransport.P2P_CLIENT
-        p2pControlWs = null
-        activeP2pTargetHost = null
-        activeP2pTargetPort = null
-        if (wasP2pClient) {
-            activeControlTransport = ActiveControlTransport.NONE
+    private fun handleP2pClientDisconnected(attemptId: Long? = null) {
+        val shouldClear: Boolean
+        synchronized(p2pSessionLock) {
+            if (attemptId != null && p2pClientAttemptGen.get() != attemptId) {
+                return
+            }
+            shouldClear = activeControlTransport == ActiveControlTransport.P2P_CLIENT
+            p2pControlWs = null
+            activeP2pTargetHost = null
+            activeP2pTargetPort = null
+            if (shouldClear) {
+                p2pClientAttemptGen.incrementAndGet()
+                activeControlTransport = ActiveControlTransport.NONE
+            }
+        }
+        if (shouldClear) {
             if (_uiState.value.sessionId != null) {
                 clearSessionState("相手端末から切断されました")
             } else {
@@ -1986,36 +2108,58 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun acceptP2pHostSession(connId: String, partner: PeerInfo) {
-        val newSessionId = "p2p-${UUID.randomUUID()}"
-        activeControlTransport = ActiveControlTransport.P2P_HOST
-        activeP2pHostConnId = connId
+        val oldClientWs: WebSocket?
+        synchronized(p2pSessionLock) {
+            if (_uiState.value.sessionId != null) {
+                p2pNode.closeHostControlConnection(connId)
+                return
+            }
+            p2pClientAttemptGen.incrementAndGet()
+            oldClientWs = p2pControlWs
+            p2pControlWs = null
+            activeP2pTargetHost = null
+            activeP2pTargetPort = null
+            activeControlTransport = ActiveControlTransport.P2P_HOST
+            activeP2pHostConnId = connId
+        }
+        try {
+            oldClientWs?.close(1000, "promoted_to_host")
+        } catch (_: Throwable) {
+        }
 
+        val newSessionId = "p2p-${UUID.randomUUID()}"
         val selfPeer = buildSelfPeerInfo(
             PeerTransport.P2P_LAN,
             p2pNode.getLocalIpv4Address(),
             p2pNode.listeningPort
         )
+        // Deterministically resolve same-role conflicts at session setup so both peers never ping-pong roles
+        val resolvedPartner = if (partner.role == selfPeer.role) {
+            partner.copy(role = selfPeer.role.toggled())
+        } else {
+            partner
+        }
         laneManager.attachHostLaneBridge(p2pNode.hostDataLaneBridge)
 
         val stateMsg = JSONObject().apply {
             put("type", "pair:state")
             put("sessionId", newSessionId)
-            put("selfId", partner.id)
+            put("selfId", resolvedPartner.id)
             put("transport", PeerTransport.P2P_LAN.name)
             put("peers", JSONArray().apply {
                 put(selfPeer.toJson())
-                put(partner.toJson())
+                put(resolvedPartner.toJson())
             })
         }
         p2pNode.sendHostControlJson(connId, stateMsg)
 
-        recordCoupledDevice(partner.deviceName)
+        recordCoupledDevice(resolvedPartner.deviceName)
         _uiState.update {
             it.copy(
                 sessionId = newSessionId,
-                partnerPeer = partner,
+                partnerPeer = resolvedPartner,
                 transportMode = PeerTransport.P2P_LAN,
-                remoteFolderName = partner.folderName ?: "",
+                remoteFolderName = resolvedPartner.folderName ?: "",
                 outgoingRequestId = null,
                 outgoingTargetPeer = null,
                 outgoingTargetName = null,
@@ -2023,7 +2167,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             )
         }
         p2pNode.updateSelfState(buildSelfBeaconState())
-        appendLog(LogLevel.SUCCESS, "p2p", "P2P直接セッション確立 (2並列共有レーン待機): ${partner.deviceName}")
+        appendLog(LogLevel.SUCCESS, "p2p", "P2P直接セッション確立 (2並列共有レーン待機): ${resolvedPartner.deviceName}")
         sendLocalTree()
         maybeTriggerAutoTransfer()
     }
@@ -2046,6 +2190,8 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun clearSessionState(phaseLabel: String) {
+        lastTreeSentKey = ""
+        lastTreeSentAtMs = 0L
         txPipeline?.cancel()
         rxPipeline?.reset("")
         laneManager.disconnect()
@@ -2719,6 +2865,18 @@ class SyncBridgeEngine(private val appContext: Context) {
     }
 
     private fun handleControlJson(raw: String, fromP2p: Boolean, p2pConnId: String?) {
+        try {
+            handleControlJsonInternal(raw, fromP2p, p2pConnId)
+        } catch (t: Throwable) {
+            appendLog(
+                LogLevel.ERROR,
+                if (fromP2p) "p2p" else "ws",
+                "制御メッセージ処理エラーを回避しました: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+            )
+        }
+    }
+
+    private fun handleControlJsonInternal(raw: String, fromP2p: Boolean, p2pConnId: String?) {
         val obj = try { JSONObject(raw) } catch (_: Throwable) { return }
         when (obj.optString("type")) {
             "p2p:hello" -> {
@@ -2738,6 +2896,22 @@ class SyncBridgeEngine(private val appContext: Context) {
                     )
                     p2pNode.closeHostControlConnection(p2pConnId)
                     return
+                }
+
+                // Resolve simultaneous outgoing P2P_CLIENT collision deterministically by deviceId
+                if (activeControlTransport == ActiveControlTransport.P2P_CLIENT && state.sessionId == null) {
+                    val senderDevId = sender.deviceId
+                    if (senderDevId != null && senderDevId.isNotEmpty() && deviceId < senderDevId) {
+                        p2pNode.sendHostControlJson(
+                            p2pConnId,
+                            JSONObject().apply {
+                                put("type", if (pairMode == "auto") "pair:auto-connect-declined" else "pair:rejected")
+                                put("reason", "同時接続の競合を回避しました（相手側からの接続を待機）")
+                            }
+                        )
+                        p2pNode.closeHostControlConnection(p2pConnId)
+                        return
+                    }
                 }
 
                 if (pairMode == "auto") {
@@ -2794,7 +2968,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val arr = obj.optJSONArray("peers") ?: JSONArray()
                 val list = ArrayList<PeerInfo>(arr.length())
                 for (i in 0 until arr.length()) {
-                    list.add(PeerInfo.fromJson(arr.getJSONObject(i), PeerTransport.RELAY))
+                    val item = arr.optJSONObject(i) ?: continue
+                    list.add(PeerInfo.fromJson(item, PeerTransport.RELAY))
                 }
                 relayPeersCache = list
                 rebuildDiscoveredPeers()
@@ -2802,7 +2977,8 @@ class SyncBridgeEngine(private val appContext: Context) {
 
             "pair:incoming" -> {
                 val reqId = obj.optString("requestId")
-                val from = PeerInfo.fromJson(obj.getJSONObject("fromPeer"), PeerTransport.RELAY)
+                val fromObj = obj.optJSONObject("fromPeer") ?: return
+                val from = PeerInfo.fromJson(fromObj, PeerTransport.RELAY)
                 _uiState.update { it.copy(incomingRequestId = reqId, incomingFromPeer = from) }
             }
 
@@ -2827,9 +3003,18 @@ class SyncBridgeEngine(private val appContext: Context) {
             "pair:rejected" -> {
                 val reason = obj.optString("reason", "接続が拒否されました")
                 if (fromP2p && activeControlTransport == ActiveControlTransport.P2P_CLIENT) {
-                    p2pControlWs?.close(1000, "rejected")
-                    p2pControlWs = null
-                    activeControlTransport = ActiveControlTransport.NONE
+                    val wsToClose: WebSocket?
+                    synchronized(p2pSessionLock) {
+                        wsToClose = p2pControlWs
+                        p2pControlWs = null
+                        activeP2pTargetHost = null
+                        activeP2pTargetPort = null
+                        activeControlTransport = ActiveControlTransport.NONE
+                    }
+                    try {
+                        wsToClose?.close(1000, "rejected")
+                    } catch (_: Throwable) {
+                    }
                 }
                 _uiState.update {
                     it.copy(
@@ -2869,9 +3054,18 @@ class SyncBridgeEngine(private val appContext: Context) {
             "pair:auto-connect-declined" -> {
                 val reason = obj.optString("reason", "")
                 if (fromP2p && activeControlTransport == ActiveControlTransport.P2P_CLIENT) {
-                    p2pControlWs?.close(1000, "declined")
-                    p2pControlWs = null
-                    activeControlTransport = ActiveControlTransport.NONE
+                    val wsToClose: WebSocket?
+                    synchronized(p2pSessionLock) {
+                        wsToClose = p2pControlWs
+                        p2pControlWs = null
+                        activeP2pTargetHost = null
+                        activeP2pTargetPort = null
+                        activeControlTransport = ActiveControlTransport.NONE
+                    }
+                    try {
+                        wsToClose?.close(1000, "declined")
+                    } catch (_: Throwable) {
+                    }
                 }
                 if (reason.isNotEmpty()) {
                     appendLog(LogLevel.WARN, "pair", reason)
@@ -2885,8 +3079,13 @@ class SyncBridgeEngine(private val appContext: Context) {
 
             "pair:state" -> {
                 val sessionId = obj.optString("sessionId")
+                if (sessionId.isEmpty()) return
                 val selfId = obj.optString("selfId")
                 val previousSessionId = _uiState.value.sessionId
+                if (fromP2p && activeControlTransport == ActiveControlTransport.P2P_HOST && previousSessionId != null) {
+                    // Ignore stray client pair:state while already serving as active P2P host
+                    return
+                }
                 val transport = if (fromP2p) PeerTransport.P2P_LAN else PeerTransport.RELAY
                 if (!fromP2p) {
                     activeControlTransport = ActiveControlTransport.RELAY
@@ -2895,7 +3094,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 var partner: PeerInfo? = null
                 var selfPeer: PeerInfo? = null
                 for (i in 0 until arr.length()) {
-                    val p = PeerInfo.fromJson(arr.getJSONObject(i), transport)
+                    val pObj = arr.optJSONObject(i) ?: continue
+                    val p = PeerInfo.fromJson(pObj, transport)
                     if (p.id == selfId) selfPeer = p else partner = p
                 }
                 val roleChanged = selfPeer != null && selfPeer.role != _uiState.value.role
@@ -2919,19 +3119,19 @@ class SyncBridgeEngine(private val appContext: Context) {
                     )
                 }
                 p2pNode.updateSelfState(buildSelfBeaconState())
-                if (roleChanged && activeTreeUri != null) {
-                    sendPeerUpdate()
-                    sendLocalTree()
-                }
                 if (sessionId != previousSessionId || laneManager.openLaneCount() == 0) {
                     val laneBase = if (fromP2p) {
-                        val h = activeP2pTargetHost ?: partner?.host ?: ""
-                        val pt = activeP2pTargetPort ?: partner?.port ?: 0
-                        "ws://$h:$pt"
+                        val h = activeP2pTargetHost ?: partner?.host
+                        val pt = activeP2pTargetPort ?: partner?.port
+                        if (isValidWsHostPort(h, pt)) "ws://${h!!.trim()}:$pt" else ""
                     } else {
                         toWsBase(_uiState.value.serverUrl)
                     }
-                    laneManager.connect(laneBase, sessionId, deviceId)
+                    if (laneBase.startsWith("ws://") || laneBase.startsWith("wss://")) {
+                        laneManager.connect(laneBase, sessionId, deviceId)
+                    } else {
+                        appendLog(LogLevel.WARN, if (fromP2p) "p2p" else "ws", "データレーン接続先が未確定のためスキップしました ($laneBase)")
+                    }
                     appendLog(
                         LogLevel.SUCCESS,
                         if (fromP2p) "p2p" else "ws",
@@ -2959,7 +3159,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                     fileCount = nextCount,
                     totalBytes = nextBytes
                 )
-                val shouldFlipSelf = nextRole == _uiState.value.role
+                // Only flip self when the partner explicitly requested a role swap (prevents ping-pong loops)
+                val shouldFlipSelf = obj.optBoolean("roleSwap", false) && nextRole == _uiState.value.role
                 val nextSelfRole = if (shouldFlipSelf) nextRole.toggled() else _uiState.value.role
                 if (shouldFlipSelf) {
                     persistence.saveRole(nextSelfRole)
@@ -2972,8 +3173,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                     )
                 }
                 if (shouldFlipSelf) {
-                    sendPeerUpdate()
-                    sendLocalTree()
+                    p2pNode.updateSelfState(buildSelfBeaconState())
+                    sendPeerUpdate(forcePartnerFlip = false)
                 }
                 maybeTriggerAutoTransfer()
             }
@@ -3032,7 +3233,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val arr = obj.optJSONArray("files") ?: JSONArray()
                 val list = ArrayList<FileEntryMeta>(arr.length())
                 for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
+                    val o = arr.optJSONObject(i) ?: continue
                     list.add(FileEntryMeta(o.optString("relativePath"), o.optLong("size"), o.optLong("lastModified")))
                 }
                 list.sortBy { it.relativePath }
@@ -3072,7 +3273,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val keys = mObj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    remoteManifest[k] = ManifestEntry.fromJson(mObj.getJSONObject(k))
+                    val entryObj = mObj.optJSONObject(k) ?: continue
+                    remoteManifest[k] = ManifestEntry.fromJson(entryObj)
                 }
             }
 
@@ -3081,14 +3283,15 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val keys = mObj.keys()
                 while (keys.hasNext()) {
                     val k = keys.next()
-                    remoteManifest[k] = ManifestEntry.fromJson(mObj.getJSONObject(k))
+                    val entryObj = mObj.optJSONObject(k) ?: continue
+                    remoteManifest[k] = ManifestEntry.fromJson(entryObj)
                 }
             }
 
             "sync:dest-index-chunk" -> {
                 val arr = obj.optJSONArray("files") ?: return
                 for (i in 0 until arr.length()) {
-                    val f = arr.getJSONObject(i)
+                    val f = arr.optJSONObject(i) ?: continue
                     val meta = FileEntryMeta(
                         relativePath = f.optString("relativePath"),
                         size = f.optLong("size"),
@@ -3277,7 +3480,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             "file:ack-batch" -> {
                 val items = obj.optJSONArray("acks") ?: obj.optJSONArray("items") ?: return
                 for (i in 0 until items.length()) {
-                    val item = items.getJSONObject(i)
+                    val item = items.optJSONObject(i) ?: continue
                     handleSenderAckItem(item.optString("relativePath"), item.optString("status", "written"))
                 }
             }
@@ -3350,7 +3553,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val unchanged = obj.optJSONArray("unchangedManifestUpdates")
                 if (unchanged != null) {
                     for (i in 0 until unchanged.length()) {
-                        val me = ManifestEntry.fromJson(unchanged.getJSONObject(i))
+                        val item = unchanged.optJSONObject(i) ?: continue
+                        val me = ManifestEntry.fromJson(item)
                         destManifest[me.relativePath] = me
                     }
                 }
@@ -3545,22 +3749,40 @@ class SyncBridgeEngine(private val appContext: Context) {
 
     private fun sendLocalTree() {
         val state = _uiState.value
-        if (state.sessionId == null || state.folderName.isEmpty()) return
-        val files = localFiles.take(8000)
-        val arr = JSONArray()
-        for (f in files) {
-            arr.put(JSONObject().apply {
-                put("relativePath", f.relativePath)
-                put("size", f.size)
-                put("lastModified", f.lastModified)
-            })
+        val sid = state.sessionId ?: return
+        if (state.folderName.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val dedupeKey = "$sid|${state.role.wireValue}|${state.folderName}|${state.localFilesVersion}"
+        if (dedupeKey == lastTreeSentKey && now - lastTreeSentAtMs < 1_500L) {
+            return
         }
-        sendControlJson(JSONObject().apply {
-            put("type", "sync:tree")
-            put("role", state.role.wireValue)
-            put("folderName", state.folderName)
-            put("files", arr)
-        })
+        lastTreeSentKey = dedupeKey
+        lastTreeSentAtMs = now
+
+        val snapshotFiles = localFiles.take(8000)
+        val roleWire = state.role.wireValue
+        val folderName = state.folderName
+        scope.launch(Dispatchers.Default) {
+            try {
+                if (_uiState.value.sessionId != sid) return@launch
+                val arr = JSONArray()
+                for (f in snapshotFiles) {
+                    arr.put(JSONObject().apply {
+                        put("relativePath", f.relativePath)
+                        put("size", f.size)
+                        put("lastModified", f.lastModified)
+                    })
+                }
+                sendControlJson(JSONObject().apply {
+                    put("type", "sync:tree")
+                    put("role", roleWire)
+                    put("folderName", folderName)
+                    put("files", arr)
+                })
+            } catch (t: Throwable) {
+                appendLog(LogLevel.WARN, "sync", "ファイル一覧送信エラー: ${t.message ?: t.javaClass.simpleName}")
+            }
+        }
     }
 
     private fun sendDestIndex(requestId: String) {
@@ -3756,7 +3978,7 @@ class SyncBridgeEngine(private val appContext: Context) {
         }.toString())
     }
 
-    private fun sendPeerUpdate() {
+    private fun sendPeerUpdate(forcePartnerFlip: Boolean = false) {
         val state = _uiState.value
         p2pNode.updateSelfState(buildSelfBeaconState())
         val payload = JSONObject().apply {
@@ -3768,6 +3990,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             put("ready", state.scanDone)
             put("fileCount", state.scannedCount)
             put("totalBytes", state.scannedTotalBytes)
+            if (forcePartnerFlip) put("roleSwap", true)
         }
         if (state.relayEnabled) {
             controlWs?.send(payload.toString())
