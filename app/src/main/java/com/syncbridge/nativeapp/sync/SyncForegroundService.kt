@@ -11,36 +11,94 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Keeps CPU, Wi-Fi radio, and WebSocket / SAF I/O pipelines active without OS throttling
  * during large multi-GB folder transfers.
+ *
+ * Uses startService() when called from the foreground (promoting to foreground in onStartCommand)
+ * and only falls back to startForegroundService() when the app is backgrounded. Also coordinates
+ * stop() vs onStartCommand() so stopService()/stopSelf() never cancels an unpromoted
+ * startForegroundService() record on Android 12-15 (which throws
+ * ForegroundServiceDidNotStartInTimeException).
  */
 class SyncForegroundService : Service() {
     companion object {
+        private const val TAG = "SyncForegroundService"
         private const val CHANNEL_ID = "syncbridge_transfer_channel"
         private const val NOTIF_ID = 4001
         private const val EXTRA_STATUS = "status_text"
+        private const val EXTRA_FGS_CONTRACT = "fgs_contract"
+
+        private val stateLock = Any()
+        private val stopRequested = AtomicBoolean(false)
+        private val fgsContractPending = AtomicBoolean(false)
+        private val foregroundEntered = AtomicBoolean(false)
+        private val serviceRunning = AtomicBoolean(false)
 
         fun startOrUpdate(context: Context, statusText: String) {
             try {
                 val intent = Intent(context, SyncForegroundService::class.java).apply {
                     putExtra(EXTRA_STATUS, statusText)
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
+                var started = false
+                synchronized(stateLock) {
+                    stopRequested.set(false)
+                    // Prefer startService() when the app is in foreground: it avoids
+                    // ForegroundServiceDidNotStartInTimeException if the transfer finishes
+                    // or cancels milliseconds later, while onStartCommand() still promotes
+                    // the service to a foreground service for long background transfers.
+                    try {
+                        intent.putExtra(EXTRA_FGS_CONTRACT, false)
+                        context.startService(intent)
+                        started = true
+                    } catch (e: IllegalStateException) {
+                        // App is in the background on Android 8+: must use startForegroundService().
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            intent.putExtra(EXTRA_FGS_CONTRACT, true)
+                            fgsContractPending.set(true)
+                            context.startForegroundService(intent)
+                            started = true
+                        } else {
+                            Log.w(TAG, "startService failed: ${e.message}")
+                        }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "startService error: ${t.message}")
+                    }
+                    if (started) {
+                        serviceRunning.set(true)
+                    }
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                fgsContractPending.set(false)
+                Log.w(TAG, "startOrUpdate ignored: ${t.message}")
             }
         }
 
         fun stop(context: Context) {
             try {
-                context.stopService(Intent(context, SyncForegroundService::class.java))
-            } catch (_: Throwable) {
+                synchronized(stateLock) {
+                    stopRequested.set(true)
+                    // If startForegroundService() was called and onStartCommand() has NOT yet
+                    // executed startForeground(), DO NOT call stopService() here — Android 12-15
+                    // will throw ForegroundServiceDidNotStartInTimeException on the main thread.
+                    // onStartCommand() will fulfill startForeground() and immediately stop itself.
+                    if (fgsContractPending.get() && !foregroundEntered.get()) {
+                        return
+                    }
+                    if (!serviceRunning.get() && !foregroundEntered.get()) {
+                        return
+                    }
+                    serviceRunning.set(false)
+                    foregroundEntered.set(false)
+                    fgsContractPending.set(false)
+                    context.stopService(Intent(context, SyncForegroundService::class.java))
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "stop ignored: ${t.message}")
             }
         }
     }
@@ -77,20 +135,71 @@ class SyncForegroundService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val text = intent?.getStringExtra(EXTRA_STATUS) ?: "ファイル同期パイプライン稼働中..."
-        try {
+        val needsFgsContract = intent?.getBooleanExtra(EXTRA_FGS_CONTRACT, false) == true || fgsContractPending.get()
+
+        val shouldStopNow: Boolean
+        val promoted: Boolean
+        synchronized(stateLock) {
+            shouldStopNow = stopRequested.get()
+            promoted = if (needsFgsContract || !shouldStopNow) {
+                tryPromoteForeground(text)
+            } else {
+                false
+            }
+            if (promoted) {
+                foregroundEntered.set(true)
+                fgsContractPending.set(false)
+            } else if (needsFgsContract) {
+                // Avoid leaving the contract flag stuck forever even if promotion failed.
+                fgsContractPending.set(false)
+            }
+            if (shouldStopNow) {
+                serviceRunning.set(false)
+                foregroundEntered.set(false)
+            }
+        }
+
+        if (shouldStopNow) {
+            try {
+                if (promoted) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        stopForeground(true)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        return START_NOT_STICKY
+    }
+
+    private fun tryPromoteForeground(text: String): Boolean {
+        return try {
+            ensureChannel()
             val notification = buildNotification(text)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIF_ID, notification)
             }
-        } catch (_: Throwable) {
-            stopSelf()
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "startForeground failed (continuing without FGS): ${t.javaClass.simpleName}: ${t.message}")
+            false
         }
-        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        synchronized(stateLock) {
+            serviceRunning.set(false)
+            foregroundEntered.set(false)
+            fgsContractPending.set(false)
+        }
         try {
             wakeLock?.takeIf { it.isHeld }?.release()
         } catch (_: Throwable) {
@@ -105,14 +214,17 @@ class SyncForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun ensureChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val nm = getSystemService(NotificationManager::class.java)
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "SyncBridge バックアップ転送",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            nm.createNotificationChannel(channel)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val nm = getSystemService(NotificationManager::class.java) ?: return
+                val channel = NotificationChannel(
+                    CHANNEL_ID,
+                    "SyncBridge バックアップ転送",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+                nm.createNotificationChannel(channel)
+            }
+        } catch (_: Throwable) {
         }
     }
 

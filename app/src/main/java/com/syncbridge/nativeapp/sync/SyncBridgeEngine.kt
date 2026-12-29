@@ -2492,7 +2492,9 @@ class SyncBridgeEngine(private val appContext: Context) {
                     put("totalFilesScanned", plan.totalSourceFiles)
                 })
 
-                SyncForegroundService.startOrUpdate(appContext, "並列読込 & 2レーン共有P2P送信中...")
+                if (filesToCopy.isNotEmpty()) {
+                    SyncForegroundService.startOrUpdate(appContext, "並列読込 & 2レーン共有P2P送信中...")
+                }
                 _uiState.update {
                     it.copy(
                         progressPhase = "transferring",
@@ -3399,8 +3401,10 @@ class SyncBridgeEngine(private val appContext: Context) {
                 receiverWrittenPaths.clear()
                 receiverHashMismatchRetryCount.set(0)
                 rxPipeline?.startTransfer(tid)
-                SyncForegroundService.startOrUpdate(appContext, "ダイレクト書込パイプライン稼働中")
                 val totalToCopy = obj.optInt("totalFilesToCopy", 0)
+                if (totalToCopy > 0) {
+                    SyncForegroundService.startOrUpdate(appContext, "ダイレクト書込パイプライン稼働中")
+                }
                 val candidateCnt = if (obj.has("candidateFiles")) obj.optInt("candidateFiles", 0) else obj.optInt("totalFilesScanned", 0)
                 val skipped = obj.optInt("skippedFiles", 0)
                 val totalBytes = obj.optLong("totalBytesToCopy", 0L)
