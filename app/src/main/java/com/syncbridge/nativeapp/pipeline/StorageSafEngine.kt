@@ -770,6 +770,124 @@ class StorageSafEngine(
         return try { DocumentsContract.deleteDocument(contentResolver, docUri) } catch (_: Throwable) { false }
     }
 
+    fun createSubDirectory(parentRelPath: String, folderName: String): String {
+        val sanitized = folderName.trim()
+            .replace('\\', '/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+        require(sanitized.isNotEmpty()) { "フォルダ名が無効です" }
+        for (seg in sanitized) {
+            require(!seg.contains('\u0000')) { "フォルダ名に無効な文字が含まれています" }
+        }
+        val parentParts = parentRelPath.trim()
+            .replace('\\', '/')
+            .split('/')
+            .filter { it.isNotBlank() && it != "." && it != ".." }
+        val allSegments = parentParts + sanitized
+        val fullRel = allSegments.joinToString("/")
+
+        val directRoot = directRootDir
+        if (directRoot != null) {
+            var cur = directRoot
+            for (seg in allSegments) {
+                cur = File(cur, seg)
+            }
+            synchronized(dirCreateLock) {
+                if (!cur.exists() && !cur.mkdirs()) {
+                    throw IllegalStateException("フォルダを作成できませんでした: $fullRel")
+                }
+                if (!cur.isDirectory) {
+                    throw IllegalStateException("同名のファイルが既に存在します: $fullRel")
+                }
+            }
+            return fullRel
+        }
+
+        ensureParentDirDocId(allSegments)
+        return fullRel
+    }
+
+    fun resolveDirectFileForRead(relativePath: String): File? {
+        val f = resolveDirectChildFile(relativePath) ?: return null
+        return if (f.exists() && f.isFile && f.canRead()) f else null
+    }
+
+    fun openReadInputStream(relativePath: String): java.io.InputStream {
+        val directTarget = resolveDirectFileForRead(relativePath)
+        if (directTarget != null) {
+            return FileInputStream(directTarget)
+        }
+        val docId = resolveExistingFileDocId(relativePath)
+            ?: throw IllegalStateException("読み取り対象ファイルが見つかりません: $relativePath")
+        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+        return contentResolver.openInputStream(docUri)
+            ?: throw IllegalStateException("入力ストリームを開けません: $relativePath")
+    }
+
+    data class ZipEntryInfo(
+        val entryPath: String,
+        val size: Long,
+        val lastModified: Long,
+        val isDirectory: Boolean
+    )
+
+    private fun sanitizeZipEntryPath(rawName: String?): String? {
+        if (rawName.isNullOrBlank()) return null
+        val normalized = rawName.replace('\\', '/').trimStart('/')
+        if (normalized.isEmpty() || normalized.contains('\u0000')) return null
+        val parts = normalized.split('/').filter { it.isNotEmpty() && it != "." }
+        if (parts.isEmpty() || parts.any { it == ".." }) return null
+        if (parts[0].contains(':')) return null
+        return parts.joinToString("/")
+    }
+
+    fun listZipEntries(zipRelativePath: String): List<ZipEntryInfo> {
+        val directFile = resolveDirectFileForRead(zipRelativePath)
+        if (directFile != null) {
+            val out = ArrayList<ZipEntryInfo>()
+            java.util.zip.ZipFile(directFile).use { zf ->
+                val entries = zf.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    val clean = sanitizeZipEntryPath(entry.name) ?: continue
+                    val mtime = if (entry.time > 0L) entry.time else System.currentTimeMillis()
+                    out.add(
+                        ZipEntryInfo(
+                            entryPath = clean,
+                            size = entry.size.coerceAtLeast(0L),
+                            lastModified = mtime,
+                            isDirectory = entry.isDirectory
+                        )
+                    )
+                }
+            }
+            out.sortBy { it.entryPath }
+            return out
+        }
+
+        val out = ArrayList<ZipEntryInfo>()
+        java.util.zip.ZipInputStream(java.io.BufferedInputStream(openReadInputStream(zipRelativePath), 64 * 1024)).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                val clean = sanitizeZipEntryPath(entry.name)
+                if (clean != null) {
+                    val mtime = if (entry.time > 0L) entry.time else System.currentTimeMillis()
+                    out.add(
+                        ZipEntryInfo(
+                            entryPath = clean,
+                            size = entry.size.coerceAtLeast(0L),
+                            lastModified = mtime,
+                            isDirectory = entry.isDirectory
+                        )
+                    )
+                }
+                zis.closeEntry()
+            }
+        }
+        out.sortBy { it.entryPath }
+        return out
+    }
+
     /**
      * Post-write SHA-256 verification reading straight into a Direct ByteBuffer
      * and feeding MessageDigest.update(ByteBuffer) without copying to a heap byte[].

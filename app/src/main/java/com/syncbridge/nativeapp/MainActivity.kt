@@ -62,6 +62,8 @@ class MainActivity : ComponentActivity() {
     private var lastPushAt = 0L
     private var lastUrgentSignature = ""
     private var lastPickerLaunchAt = 0L
+    @Volatile
+    private var pendingFolderPickTarget = "left"
     private val snapshotExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "SyncBridge-Snapshot").apply { isDaemon = true }
     }
@@ -72,6 +74,8 @@ class MainActivity : ComponentActivity() {
     private val folderPickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
+        val target = pendingFolderPickTarget
+        pendingFolderPickTarget = "left"
         if (uri != null) {
             val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
@@ -90,7 +94,11 @@ class MainActivity : ComponentActivity() {
                 } catch (_: Throwable) {
                 }
             }
-            engine.selectFolderUri(uri)
+            if (target == "right") {
+                engine.selectSecondaryFolderUri(uri)
+            } else {
+                engine.selectFolderUri(uri)
+            }
         }
     }
 
@@ -374,6 +382,11 @@ class MainActivity : ComponentActivity() {
             s.progressPhase,
             s.localFilesVersion.toString(),
             s.remoteFilesVersion.toString(),
+            s.secondaryFilesVersion.toString(),
+            s.secondaryFolderName,
+            s.secondaryScanning.toString(),
+            s.localOpActive.toString(),
+            s.localOpMessage,
             (s.diffSummary != null).toString(),
             s.copyResult?.id ?: "",
             s.startupPermDialogNeeded.toString(),
@@ -515,6 +528,10 @@ class MainActivity : ComponentActivity() {
             engine.getRemoteFilesSliceJson(offset, limit)
 
         @JavascriptInterface
+        fun getSecondaryLocalFilesSliceJson(offset: Int, limit: Int): String =
+            engine.getSecondaryLocalFilesSliceJson(offset, limit)
+
+        @JavascriptInterface
         fun setDeviceName(name: String) {
             engine.setDeviceName(name)
         }
@@ -562,9 +579,59 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface
         fun pickFolder() {
             runOnUiThread {
+                pendingFolderPickTarget = "left"
                 launchFolderPickerSafe()
             }
         }
+
+        @JavascriptInterface
+        fun pickSecondaryFolder() {
+            runOnUiThread {
+                pendingFolderPickTarget = "right"
+                launchFolderPickerSafe()
+            }
+        }
+
+        @JavascriptInterface
+        fun selectSecondaryProfile(profileId: String) {
+            engine.selectSecondaryProfileById(profileId)
+        }
+
+        @JavascriptInterface
+        fun rescanSecondaryFolder() {
+            try {
+                engine.rescanSecondaryFolder()
+            } catch (_: Throwable) {
+            }
+        }
+
+        @JavascriptInterface
+        fun listZipEntriesJson(side: String, zipRelativePath: String): String =
+            engine.listZipEntriesJson(side, zipRelativePath)
+
+        @JavascriptInterface
+        fun createLocalDirOnSideJson(side: String, parentPath: String, name: String): String =
+            engine.createLocalDirOnSideJson(side, parentPath, name)
+
+        @JavascriptInterface
+        fun requestRemoteCreateDir(parentPath: String, name: String) {
+            engine.requestRemoteCreateDir(parentPath, name)
+        }
+
+        @JavascriptInterface
+        fun copyOrMoveLocalBetweenPanesJson(requestJson: String): String =
+            engine.copyOrMoveLocalBetweenPanesJson(requestJson)
+
+        @JavascriptInterface
+        fun cancelLocalOp() {
+            engine.cancelLocalOp()
+        }
+
+        @JavascriptInterface
+        fun loadConfigFileJson(): String = engine.loadConfigFileJson()
+
+        @JavascriptInterface
+        fun saveConfigFileJson(json: String): Boolean = engine.saveConfigFileJson(json)
 
         @JavascriptInterface
         fun rescanActiveFolder() {

@@ -30,12 +30,14 @@ class LocalPersistence(private val context: Context) {
     private val coupledFile = File(context.filesDir, "coupled_devices.json")
     private val logsJsonFile = File(context.filesDir, "diagnostic_logs.json")
     private val errorLogTextFile = File(context.filesDir, "syncbridge_error.log")
+    private val appConfigFile = File(context.filesDir, "syncbridge-config.json")
     private val fileLock = Any()
 
     companion object {
         private const val MAX_PERSISTED_UI_LOGS = 260
         private const val MAX_ERROR_LOG_FILE_BYTES = 512L * 1024L
         private const val KEEP_ERROR_LOG_TAIL_BYTES = 256 * 1024
+        private const val CONFIG_FILE_NAME = "syncbridge-config.json"
     }
 
     fun getServerUrl(): String =
@@ -96,6 +98,100 @@ class LocalPersistence(private val context: Context) {
 
     fun saveLastProfileId(role: DeviceRole, id: String?) {
         prefs.edit().putString("last_profile_${role.wireValue}", id).apply()
+    }
+
+    fun getLastSecondaryProfileId(): String? =
+        prefs.getString("last_secondary_profile_id", null)
+
+    fun saveLastSecondaryProfileId(id: String?) {
+        prefs.edit().putString("last_secondary_profile_id", id).apply()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolvePublicDocumentsConfigFile(): File? {
+        return try {
+            val docs = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOCUMENTS
+            ) ?: return null
+            File(File(docs, "SyncBridge"), CONFIG_FILE_NAME)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveExternalAppConfigFile(): File? {
+        return try {
+            val dir = context.getExternalFilesDir(null) ?: return null
+            File(dir, CONFIG_FILE_NAME)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun getAppConfigFilePath(): String {
+        val pub = resolvePublicDocumentsConfigFile()
+        if (pub != null && pub.exists()) return pub.absolutePath
+        return appConfigFile.absolutePath
+    }
+
+    fun loadAppConfigFileJson(): String = synchronized(fileLock) {
+        val candidates = listOfNotNull(
+            appConfigFile,
+            resolveExternalAppConfigFile(),
+            resolvePublicDocumentsConfigFile()
+        )
+        var bestJson = ""
+        var bestUpdatedAt = -1L
+        for (file in candidates) {
+            try {
+                if (!file.exists() || !file.isFile || file.length() <= 0L) continue
+                val text = file.readText(Charsets.UTF_8)
+                val obj = JSONObject(text)
+                val updatedAt = obj.optLong("updatedAt", file.lastModified())
+                if (updatedAt >= bestUpdatedAt) {
+                    bestUpdatedAt = updatedAt
+                    bestJson = text
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        bestJson
+    }
+
+    private fun writeFileAtomically(target: File, content: String): Boolean {
+        return try {
+            val parent = target.parentFile
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs()
+            }
+            val tmp = File(parent ?: context.filesDir, "${target.name}.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (target.exists() && !target.delete()) {
+                target.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            } else if (!tmp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+                tmp.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun saveAppConfigFileJson(json: String): Boolean = synchronized(fileLock) {
+        val normalized = try {
+            val obj = JSONObject(json)
+            if (!obj.has("schemaVersion")) obj.put("schemaVersion", 1)
+            if (!obj.has("updatedAt")) obj.put("updatedAt", System.currentTimeMillis())
+            obj.toString(2)
+        } catch (_: Throwable) {
+            return false
+        }
+        val primaryOk = writeFileAtomically(appConfigFile, normalized)
+        resolveExternalAppConfigFile()?.let { writeFileAtomically(it, normalized) }
+        resolvePublicDocumentsConfigFile()?.let { writeFileAtomically(it, normalized) }
+        primaryOk
     }
 
     fun getSyncOptions(): SyncOptions = SyncOptions(

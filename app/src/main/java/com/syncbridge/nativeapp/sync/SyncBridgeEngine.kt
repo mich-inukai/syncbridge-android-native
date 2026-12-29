@@ -14,6 +14,7 @@ import com.syncbridge.nativeapp.pipeline.DataLaneManager
 import com.syncbridge.nativeapp.pipeline.DirectBufferPool
 import com.syncbridge.nativeapp.pipeline.InternalStagingManager
 import com.syncbridge.nativeapp.pipeline.LaneStatusSnapshot
+import com.syncbridge.nativeapp.pipeline.LocalDualFilerOps
 import com.syncbridge.nativeapp.pipeline.ReceiverWritePipeline
 import com.syncbridge.nativeapp.pipeline.SenderReadPipeline
 import com.syncbridge.nativeapp.pipeline.StagingStatusSnapshot
@@ -176,6 +177,20 @@ data class SyncUiState(
     val localDedupeLastReportJson: String? = null,
     val localDedupeRevision: Int = 0,
     val localHashCacheCount: Int = 0,
+    val secondaryFolderName: String = "",
+    val secondaryProfileId: String? = null,
+    val secondaryScannedCount: Int = 0,
+    val secondaryScannedTotalBytes: Long = 0L,
+    val secondaryScanning: Boolean = false,
+    val secondaryFilesVersion: Int = 0,
+    val localEmptyDirs: List<String> = emptyList(),
+    val secondaryEmptyDirs: List<String> = emptyList(),
+    val remoteEmptyDirs: List<String> = emptyList(),
+    val localOpActive: Boolean = false,
+    val localOpMessage: String = "",
+    val localOpDone: Int = 0,
+    val localOpTotal: Int = 0,
+    val configFilePath: String = "",
     val logs: List<DiagnosticLogEntry> = emptyList()
 )
 
@@ -242,6 +257,20 @@ class SyncBridgeEngine(private val appContext: Context) {
     private var p2pControlWs: WebSocket? = null
     @Volatile
     private var safEngine: StorageSafEngine? = null
+    @Volatile
+    private var secondarySafEngine: StorageSafEngine? = null
+    @Volatile
+    private var secondaryTreeUri: Uri? = null
+    private val secondaryScanGen = AtomicInteger(0)
+    @Volatile
+    private var secondaryFiles: List<FileEntryMeta> = emptyList()
+    private val secondaryFilesByPath = ConcurrentHashMap<String, FileEntryMeta>()
+    private val secondaryVersionGen = AtomicInteger(0)
+    private val localEmptyDirSet = ConcurrentHashMap.newKeySet<String>()
+    private val secondaryEmptyDirSet = ConcurrentHashMap.newKeySet<String>()
+    private val remoteEmptyDirSet = ConcurrentHashMap.newKeySet<String>()
+    private var localOpJob: Job? = null
+    private val localOpCancelled = AtomicBoolean(false)
     private var rxPipeline: ReceiverWritePipeline? = null
     private var txPipeline: SenderReadPipeline? = null
     private val pipelineLock = Any()
@@ -520,6 +549,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             coupledDevices = persistence.loadCoupledDevices(),
             syncHistory = persistence.loadHistory(),
             batteryOptimizationIgnored = checkBatteryOptimizationIgnored(),
+            configFilePath = persistence.getAppConfigFilePath(),
             logs = persistence.loadDiagnosticLogs()
         )
     )
@@ -529,6 +559,7 @@ class SyncBridgeEngine(private val appContext: Context) {
         p2pNode.start(buildSelfBeaconState())
         refreshP2pEndpointStatus()
         attemptInitialFolderAutoRestore()
+        attemptInitialSecondaryAutoRestore()
         if (_uiState.value.relayEnabled) {
             connect(silentIfOffline = true)
         }
@@ -1243,6 +1274,9 @@ class SyncBridgeEngine(private val appContext: Context) {
             lastLocalDedupeClusters = emptyList()
         }
         val isSameFolderRescan = (activeTreeUri == treeUri)
+        if (!isSameFolderRescan) {
+            localEmptyDirSet.clear()
+        }
         activeTreeUri = treeUri
         persistence.setStartupPermDismissed(true)
 
@@ -1268,7 +1302,8 @@ class SyncBridgeEngine(private val appContext: Context) {
                 localDedupeScanning = false,
                 localDedupeDeleting = false,
                 localDedupeProgress = "",
-                localDedupeClustersJson = "[]"
+                localDedupeClustersJson = "[]",
+                localEmptyDirs = if (isSameFolderRescan) localEmptyDirSet.sorted() else emptyList()
             )
         }
 
@@ -4067,6 +4102,74 @@ class SyncBridgeEngine(private val appContext: Context) {
                 }
             }
 
+            "sync:create-dir" -> {
+                val reqId = obj.optString("requestId", "")
+                val parentPath = obj.optString("parentPath", "").trim('/')
+                val folderName = obj.optString("name", "").trim()
+                val engine = safEngine
+                if (engine == null) {
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:create-dir-ack")
+                        put("requestId", reqId)
+                        put("ok", false)
+                        put("error", "相手端末でフォルダが開かれていません")
+                    })
+                    return
+                }
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        val createdRel = engine.createSubDirectory(parentPath, folderName)
+                        localEmptyDirSet.add(createdRel)
+                        val ver = localVersionGen.incrementAndGet()
+                        _uiState.update {
+                            it.copy(
+                                localFilesVersion = ver,
+                                localEmptyDirs = localEmptyDirSet.sorted()
+                            )
+                        }
+                        appendLog(LogLevel.SUCCESS, "sync", "相手端末からの要求でフォルダを作成しました: $createdRel")
+                        sendControlJson(JSONObject().apply {
+                            put("type", "sync:create-dir-ack")
+                            put("requestId", reqId)
+                            put("ok", true)
+                            put("createdPath", createdRel)
+                        })
+                        sendLocalTree()
+                    } catch (t: Throwable) {
+                        val err = t.message ?: t.javaClass.simpleName
+                        appendLog(LogLevel.WARN, "sync", "新規フォルダ作成失敗 ($folderName): $err")
+                        sendControlJson(JSONObject().apply {
+                            put("type", "sync:create-dir-ack")
+                            put("requestId", reqId)
+                            put("ok", false)
+                            put("error", err)
+                        })
+                    }
+                }
+            }
+
+            "sync:create-dir-ack" -> {
+                val ok = obj.optBoolean("ok", false)
+                val createdPath = obj.optString("createdPath", "").trim('/')
+                val err = obj.optString("error", "")
+                if (ok && createdPath.isNotEmpty()) {
+                    remoteEmptyDirSet.add(createdPath)
+                    val rVer = remoteVersionGen.incrementAndGet()
+                    _uiState.update {
+                        it.copy(
+                            remoteFilesVersion = rVer,
+                            remoteEmptyDirs = remoteEmptyDirSet.sorted(),
+                            folderError = null
+                        )
+                    }
+                    appendLog(LogLevel.SUCCESS, "sync", "相手端末に新規フォルダを作成しました: $createdPath")
+                } else if (!ok) {
+                    val msg = if (err.isNotEmpty()) err else "相手端末での新規フォルダ作成に失敗しました"
+                    appendLog(LogLevel.WARN, "sync", msg)
+                    _uiState.update { it.copy(folderError = msg) }
+                }
+            }
+
             "sync:tree" -> {
                 val fName = obj.optString("folderName", "")
                 val arr = obj.optJSONArray("files") ?: JSONArray()
@@ -4076,12 +4179,23 @@ class SyncBridgeEngine(private val appContext: Context) {
                     list.add(FileEntryMeta(o.optString("relativePath"), o.optLong("size"), o.optLong("lastModified")))
                 }
                 list.sortBy { it.relativePath }
+                val emptyArr = obj.optJSONArray("emptyDirs")
+                if (emptyArr != null) {
+                    remoteEmptyDirSet.clear()
+                    for (i in 0 until emptyArr.length()) {
+                        val d = emptyArr.optString(i, "").trim('/')
+                        if (d.isNotEmpty()) remoteEmptyDirSet.add(d)
+                    }
+                } else if (!fName.equals(_uiState.value.remoteFolderName, ignoreCase = true)) {
+                    remoteEmptyDirSet.clear()
+                }
                 remoteFilesList = list
                 val rVer = remoteVersionGen.incrementAndGet()
                 _uiState.update {
                     it.copy(
                         remoteFolderName = fName,
                         remoteFilesVersion = rVer,
+                        remoteEmptyDirs = remoteEmptyDirSet.sorted(),
                         remoteFolders = DiffAndTreeEngine.buildFolderSummaries(list)
                     )
                 }
@@ -4856,7 +4970,8 @@ class SyncBridgeEngine(private val appContext: Context) {
         val sid = state.sessionId ?: return
         if (state.folderName.isEmpty()) return
         val now = System.currentTimeMillis()
-        val dedupeKey = "$sid|${state.role.wireValue}|${state.folderName}|${state.localFilesVersion}"
+        val emptySnapshot = localEmptyDirSet.sorted()
+        val dedupeKey = "$sid|${state.role.wireValue}|${state.folderName}|${state.localFilesVersion}|${emptySnapshot.size}"
         if (dedupeKey == lastTreeSentKey && now - lastTreeSentAtMs < 1_500L) {
             return
         }
@@ -4882,6 +4997,7 @@ class SyncBridgeEngine(private val appContext: Context) {
                     put("role", roleWire)
                     put("folderName", folderName)
                     put("files", arr)
+                    put("emptyDirs", JSONArray(emptySnapshot))
                 })
             } catch (t: Throwable) {
                 appendLog(LogLevel.WARN, "sync", "ファイル一覧送信エラー: ${t.message ?: t.javaClass.simpleName}")
@@ -5220,6 +5336,507 @@ class SyncBridgeEngine(private val appContext: Context) {
         return arr.toString()
     }
 
+    fun getSecondaryLocalFilesSliceJson(offset: Int, limit: Int): String {
+        val snapshot = secondaryFiles
+        if (offset < 0 || offset >= snapshot.size || limit <= 0) return "[]"
+        val end = (offset + limit).coerceAtMost(snapshot.size)
+        val arr = JSONArray()
+        for (i in offset until end) {
+            arr.put(snapshot[i].toWebJson())
+        }
+        return arr.toString()
+    }
+
+    private fun attemptInitialSecondaryAutoRestore() {
+        val profiles = _uiState.value.savedProfiles
+        if (profiles.isEmpty()) return
+        val persistedAll = getPersistedTreeUriSet(DeviceRole.SENDER, refresh = false) +
+            getPersistedTreeUriSet(DeviceRole.RECEIVER, refresh = false)
+        val hasAll = _uiState.value.hasAllFilesAccess
+        val savedSecId = persistence.getLastSecondaryProfileId()
+        val candidate = profiles.find { it.id == savedSecId }
+            ?: profiles.firstOrNull { it.id != _uiState.value.activeProfileId }
+            ?: profiles.firstOrNull()
+        if (candidate != null && (hasAll || persistedAll.contains(candidate.treeUriString))) {
+            selectSecondaryFolderUri(Uri.parse(candidate.treeUriString), existingProfileId = candidate.id)
+        }
+    }
+
+    fun selectSecondaryProfileById(profileId: String) {
+        val profile = _uiState.value.savedProfiles.find { it.id == profileId } ?: return
+        selectSecondaryFolderUri(Uri.parse(profile.treeUriString), existingProfileId = profile.id)
+    }
+
+    fun rescanSecondaryFolder() {
+        val uri = secondaryTreeUri ?: _uiState.value.secondaryProfileId?.let { pid ->
+            _uiState.value.savedProfiles.find { it.id == pid }?.treeUriString?.let {
+                try { Uri.parse(it) } catch (_: Throwable) { null }
+            }
+        } ?: return
+        selectSecondaryFolderUri(uri, existingProfileId = _uiState.value.secondaryProfileId)
+    }
+
+    fun selectSecondaryFolderUri(treeUri: Uri, existingProfileId: String? = null) {
+        val myGen = secondaryScanGen.incrementAndGet()
+        val isSame = (secondaryTreeUri == treeUri)
+        if (!isSame) {
+            secondaryEmptyDirSet.clear()
+        }
+        secondaryTreeUri = treeUri
+        _uiState.update {
+            it.copy(
+                secondaryFolderName = if (isSame && it.secondaryFolderName.isNotEmpty()) it.secondaryFolderName else "走査中...",
+                secondaryScanning = true,
+                secondaryEmptyDirs = if (isSame) secondaryEmptyDirSet.sorted() else emptyList()
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            if (secondaryScanGen.get() != myGen) return@launch
+            try {
+                refreshPersistedUriCache()
+                val hasAllFiles = StorageSafEngine.hasAllFilesAccess(appContext)
+                val existing = secondarySafEngine
+                val engine = if (existing != null && existing.matchesTreeAndMode(treeUri, hasAllFiles)) {
+                    existing.clearCaches()
+                    existing
+                } else {
+                    StorageSafEngine(appContext, treeUri).also { secondarySafEngine = it }
+                }
+                val rootName = engine.getRootFolderName()
+                _uiState.update { it.copy(secondaryFolderName = rootName) }
+
+                val skipHidden = _uiState.value.options.skipHiddenFiles
+                val files = engine.scanAllFiles(
+                    skipHidden = skipHidden,
+                    isCancelled = { secondaryScanGen.get() != myGen },
+                    onBatch = { c, tb ->
+                        if (secondaryScanGen.get() == myGen) {
+                            _uiState.update { s ->
+                                s.copy(secondaryScannedCount = c, secondaryScannedTotalBytes = tb)
+                            }
+                        }
+                    }
+                )
+                if (secondaryScanGen.get() != myGen) return@launch
+
+                secondaryFilesByPath.clear()
+                var totalBytes = 0L
+                for (f in files) {
+                    secondaryFilesByPath[f.relativePath] = f
+                    totalBytes += f.size
+                }
+                secondaryFiles = files
+
+                // Ensure this folder is also saved in savedProfiles for quick switching
+                val uriStr = treeUri.toString()
+                val curProfiles = _uiState.value.savedProfiles
+                val matchedProfile = existingProfileId?.let { id -> curProfiles.find { it.id == id } }
+                    ?: curProfiles.find { it.treeUriString == uriStr }
+                val finalProfileId: String
+                val nextProfiles: List<SavedFolderProfile>
+                if (matchedProfile != null) {
+                    finalProfileId = matchedProfile.id
+                    nextProfiles = curProfiles.map {
+                        if (it.id == matchedProfile.id) {
+                            it.copy(
+                                folderName = rootName,
+                                lastFileCount = files.size,
+                                lastTotalBytes = totalBytes
+                            )
+                        } else it
+                    }
+                } else {
+                    finalProfileId = UUID.randomUUID().toString()
+                    val created = SavedFolderProfile(
+                        id = finalProfileId,
+                        role = _uiState.value.role,
+                        folderName = rootName,
+                        treeUriString = uriStr,
+                        lastSyncAt = 0L,
+                        lastFileCount = files.size,
+                        lastTotalBytes = totalBytes,
+                        createdAt = System.currentTimeMillis()
+                    )
+                    nextProfiles = (listOf(created) + curProfiles).take(32)
+                }
+                persistence.saveProfiles(nextProfiles)
+                persistence.saveLastSecondaryProfileId(finalProfileId)
+
+                val ver = secondaryVersionGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        secondaryFolderName = rootName,
+                        secondaryProfileId = finalProfileId,
+                        secondaryScannedCount = files.size,
+                        secondaryScannedTotalBytes = totalBytes,
+                        secondaryScanning = false,
+                        secondaryFilesVersion = ver,
+                        savedProfiles = nextProfiles
+                    )
+                }
+                appendLog(LogLevel.INFO, "scan", "右ペイン(自端末)スキャン完了: $rootName (${files.size}件)")
+            } catch (t: Throwable) {
+                if (secondaryScanGen.get() == myGen) {
+                    _uiState.update {
+                        it.copy(
+                            secondaryScanning = false,
+                            folderError = "右ペインフォルダの読み込みに失敗しました: ${t.message ?: t.javaClass.simpleName}"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun listZipEntriesJson(side: String, zipRelativePath: String): String {
+        val engine = if (side == "right") secondarySafEngine else safEngine
+        if (engine == null) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "対象フォルダが開かれていません")
+                put("entries", JSONArray())
+            }.toString()
+        }
+        return try {
+            val entries = engine.listZipEntries(zipRelativePath)
+            val arr = JSONArray()
+            for (e in entries) {
+                arr.put(JSONObject().apply {
+                    put("entryPath", e.entryPath)
+                    put("size", e.size)
+                    put("lastModified", e.lastModified)
+                    put("isDirectory", e.isDirectory)
+                })
+            }
+            JSONObject().apply {
+                put("ok", true)
+                put("entries", arr)
+            }.toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("error", t.message ?: "ZIPの読み込みに失敗しました")
+                put("entries", JSONArray())
+            }.toString()
+        }
+    }
+
+    fun createLocalDirOnSideJson(side: String, parentPath: String, name: String): String {
+        val isRight = (side == "right")
+        val engine = if (isRight) secondarySafEngine else safEngine
+        if (engine == null) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "対象フォルダが選択されていません")
+            }.toString()
+        }
+        return try {
+            val createdRel = engine.createSubDirectory(parentPath, name)
+            if (isRight) {
+                secondaryEmptyDirSet.add(createdRel)
+                val ver = secondaryVersionGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        secondaryFilesVersion = ver,
+                        secondaryEmptyDirs = secondaryEmptyDirSet.sorted()
+                    )
+                }
+            } else {
+                localEmptyDirSet.add(createdRel)
+                val ver = localVersionGen.incrementAndGet()
+                _uiState.update {
+                    it.copy(
+                        localFilesVersion = ver,
+                        localEmptyDirs = localEmptyDirSet.sorted()
+                    )
+                }
+                sendLocalTree()
+            }
+            // If both local panes point to the exact same folder URI, reflect the new folder on both sides
+            if (activeTreeUri != null && activeTreeUri == secondaryTreeUri) {
+                localEmptyDirSet.add(createdRel)
+                secondaryEmptyDirSet.add(createdRel)
+                _uiState.update {
+                    it.copy(
+                        localFilesVersion = localVersionGen.incrementAndGet(),
+                        secondaryFilesVersion = secondaryVersionGen.incrementAndGet(),
+                        localEmptyDirs = localEmptyDirSet.sorted(),
+                        secondaryEmptyDirs = secondaryEmptyDirSet.sorted()
+                    )
+                }
+            }
+            appendLog(LogLevel.SUCCESS, "sync", "新規フォルダを作成しました: $createdRel")
+            JSONObject().apply {
+                put("ok", true)
+                put("createdPath", createdRel)
+            }.toString()
+        } catch (t: Throwable) {
+            val err = t.message ?: "フォルダ作成に失敗しました"
+            appendLog(LogLevel.WARN, "sync", "フォルダ作成失敗: $err")
+            JSONObject().apply {
+                put("ok", false)
+                put("error", err)
+            }.toString()
+        }
+    }
+
+    fun requestRemoteCreateDir(parentPath: String, name: String) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return
+        val state = _uiState.value
+        if (state.sessionId == null || state.partnerPeer == null) {
+            _uiState.update { it.copy(folderError = "相手端末と連携していないためリモートフォルダを作成できません") }
+            return
+        }
+        sendControlJson(JSONObject().apply {
+            put("type", "sync:create-dir")
+            put("requestId", UUID.randomUUID().toString())
+            put("parentPath", parentPath.trim('/'))
+            put("name", cleanName)
+        })
+    }
+
+    fun cancelLocalOp() {
+        localOpCancelled.set(true)
+        localOpJob?.cancel()
+    }
+
+    /**
+     * Direct local self-device copy / move / ZIP extraction between left and right panes.
+     * NEVER uses InternalStagingManager (writes directly to SD card / destination storage).
+     */
+    fun copyOrMoveLocalBetweenPanesJson(requestJson: String): String {
+        val cur = _uiState.value
+        if (cur.localOpActive) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "他のローカルファイル操作が実行中です")
+            }.toString()
+        }
+        val req = try {
+            JSONObject(requestJson)
+        } catch (_: Throwable) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "リクエスト形式が無効です")
+            }.toString()
+        }
+        val srcSide = req.optString("sourceSide", "left")
+        val destSide = req.optString("destSide", "right")
+        val move = req.optBoolean("move", false)
+        val zipSourcePath = req.optString("zipSourcePath", "").takeIf { it.isNotBlank() }
+        val destDirPrefix = req.optString("destDirPrefix", "").trim('/')
+        val itemsArr = req.optJSONArray("items") ?: JSONArray()
+        val items = ArrayList<LocalDualFilerOps.CopyItemSpec>(itemsArr.length())
+        for (i in 0 until itemsArr.length()) {
+            val o = itemsArr.optJSONObject(i) ?: continue
+            val rel = o.optString("relativePath", "").trim('/')
+            if (rel.isEmpty()) continue
+            items.add(
+                LocalDualFilerOps.CopyItemSpec(
+                    relativePath = rel,
+                    isFolder = o.optBoolean("isFolder", false),
+                    destRelativePath = o.optString("destRelativePath", "").trim('/'),
+                    sourceLastModified = o.optLong("lastModified", 0L)
+                )
+            )
+        }
+        if (items.isEmpty()) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "対象ファイルが選択されていません")
+            }.toString()
+        }
+
+        val srcEngine = if (srcSide == "right") secondarySafEngine else safEngine
+        val destEngine = if (destSide == "right") secondarySafEngine else safEngine
+        if (srcEngine == null || destEngine == null) {
+            return JSONObject().apply {
+                put("ok", false)
+                put("error", "コピー元または保存先フォルダが開かれていません")
+            }.toString()
+        }
+        val srcTreeUri = if (srcSide == "right") secondaryTreeUri else activeTreeUri
+        val destTreeUri = if (destSide == "right") secondaryTreeUri else activeTreeUri
+        val sameTree = (srcTreeUri != null && srcTreeUri == destTreeUri)
+        val srcAllFiles = if (srcSide == "right") secondaryFiles else localFiles
+        val opts = cur.options
+        val effectiveMove = move && zipSourcePath == null
+
+        localOpCancelled.set(false)
+        val actionLabel = when {
+            zipSourcePath != null -> "ZIPから直接展開中..."
+            effectiveMove -> "ローカル直接移動中..."
+            else -> "ローカル直接コピー中..."
+        }
+        _uiState.update {
+            it.copy(
+                localOpActive = true,
+                localOpMessage = actionLabel,
+                localOpDone = 0,
+                localOpTotal = items.size,
+                folderError = null
+            )
+        }
+
+        localOpJob = scope.launch(Dispatchers.IO) {
+            try {
+                val res = LocalDualFilerOps.copyOrMoveDirect(
+                    srcEngine = srcEngine,
+                    destEngine = destEngine,
+                    sameTree = sameTree,
+                    srcAllFiles = srcAllFiles,
+                    items = items,
+                    move = effectiveMove,
+                    zipSourcePath = zipSourcePath,
+                    destDirPrefix = destDirPrefix,
+                    preserveTimestamp = opts.preserveTimestamp,
+                    preferCaptureTimestamp = opts.preferMediaCaptureTimestamp,
+                    bufferPool = directPool,
+                    isCancelled = { localOpCancelled.get() },
+                    onProgress = { done, total, activePath ->
+                        _uiState.update { s ->
+                            s.copy(
+                                localOpDone = done,
+                                localOpTotal = total,
+                                localOpMessage = "$actionLabel ($done/$total) ${activePath.substringAfterLast('/')}"
+                            )
+                        }
+                    }
+                )
+
+                // Update in-memory file lists cleanly without requiring a full rescan
+                fun applyDestUpdates(isRight: Boolean) {
+                    val map = if (isRight) secondaryFilesByPath else localFilesByPath
+                    for (f in res.copiedFiles) {
+                        map[f.relativePath] = f
+                    }
+                    val sorted = map.values.sortedBy { it.relativePath }
+                    val bytes = sorted.sumOf { it.size }
+                    if (isRight) {
+                        secondaryFiles = sorted
+                        val ver = secondaryVersionGen.incrementAndGet()
+                        _uiState.update {
+                            it.copy(
+                                secondaryScannedCount = sorted.size,
+                                secondaryScannedTotalBytes = bytes,
+                                secondaryFilesVersion = ver
+                            )
+                        }
+                    } else {
+                        localFiles = sorted
+                        localTotalBytes.set(bytes)
+                        val ver = localVersionGen.incrementAndGet()
+                        _uiState.update {
+                            it.copy(
+                                scannedCount = sorted.size,
+                                scannedTotalBytes = bytes,
+                                localFilesVersion = ver,
+                                localFolders = DiffAndTreeEngine.buildFolderSummaries(sorted)
+                            )
+                        }
+                    }
+                }
+
+                fun applySrcDeletes(isRight: Boolean) {
+                    if (res.deletedSourcePaths.isEmpty()) return
+                    val map = if (isRight) secondaryFilesByPath else localFilesByPath
+                    for (p in res.deletedSourcePaths) {
+                        map.remove(p)
+                    }
+                    val sorted = map.values.sortedBy { it.relativePath }
+                    val bytes = sorted.sumOf { it.size }
+                    if (isRight) {
+                        secondaryFiles = sorted
+                        val ver = secondaryVersionGen.incrementAndGet()
+                        _uiState.update {
+                            it.copy(
+                                secondaryScannedCount = sorted.size,
+                                secondaryScannedTotalBytes = bytes,
+                                secondaryFilesVersion = ver
+                            )
+                        }
+                    } else {
+                        localFiles = sorted
+                        localTotalBytes.set(bytes)
+                        val ver = localVersionGen.incrementAndGet()
+                        _uiState.update {
+                            it.copy(
+                                scannedCount = sorted.size,
+                                scannedTotalBytes = bytes,
+                                localFilesVersion = ver,
+                                localFolders = DiffAndTreeEngine.buildFolderSummaries(sorted)
+                            )
+                        }
+                    }
+                }
+
+                applyDestUpdates(destSide == "right")
+                if (sameTree) {
+                    applyDestUpdates(srcSide == "right")
+                }
+                if (res.deletedSourcePaths.isNotEmpty()) {
+                    applySrcDeletes(srcSide == "right")
+                    if (sameTree) {
+                        applySrcDeletes(destSide == "right")
+                    }
+                }
+
+                val summaryMsg = buildString {
+                    append(
+                        when {
+                            zipSourcePath != null -> "ZIP展開完了(直接書込): "
+                            effectiveMove -> "ローカル移動完了(直接書込): "
+                            else -> "ローカルコピー完了(直接書込): "
+                        }
+                    )
+                    append("${res.copiedFiles.size}件")
+                    if (res.skippedCount > 0) append(" / スキップ ${res.skippedCount}件")
+                    if (res.failedMessages.isNotEmpty()) append(" / 失敗 ${res.failedMessages.size}件")
+                }
+                appendLog(
+                    if (res.failedMessages.isEmpty()) LogLevel.SUCCESS else LogLevel.WARN,
+                    "sync",
+                    summaryMsg,
+                    res.failedMessages.take(3).joinToString("; ").takeIf { it.isNotEmpty() }
+                )
+                _uiState.update {
+                    it.copy(
+                        localOpActive = false,
+                        localOpMessage = summaryMsg,
+                        folderError = if (res.failedMessages.isNotEmpty()) res.failedMessages.first() else null
+                    )
+                }
+            } catch (t: Throwable) {
+                val err = t.message ?: t.javaClass.simpleName
+                appendLog(LogLevel.ERROR, "sync", "ローカル直接操作エラー: $err")
+                _uiState.update {
+                    it.copy(
+                        localOpActive = false,
+                        localOpMessage = "",
+                        folderError = "ローカルファイル操作エラー: $err"
+                    )
+                }
+            }
+        }
+
+        return JSONObject().apply {
+            put("ok", true)
+            put("started", true)
+        }.toString()
+    }
+
+    fun loadConfigFileJson(): String = persistence.loadAppConfigFileJson()
+
+    fun saveConfigFileJson(json: String): Boolean {
+        val ok = persistence.saveAppConfigFileJson(json)
+        if (ok) {
+            val path = persistence.getAppConfigFilePath()
+            _uiState.update { it.copy(configFilePath = path) }
+        }
+        return ok
+    }
+
     fun toWebStateSnapshotJson(state: SyncUiState = _uiState.value): String {
         val persistedUris = getPersistedTreeUriSet(state.role, refresh = false)
         val lanes = if (state.role == DeviceRole.RECEIVER && remoteLaneSnapshots.isNotEmpty()) {
@@ -5430,6 +6047,24 @@ class SyncBridgeEngine(private val appContext: Context) {
             put("revision", state.localDedupeRevision)
             put("cacheCount", state.localHashCacheCount)
         })
+        root.put("secondaryLocalFolder", JSONObject().apply {
+            put("folderName", state.secondaryFolderName)
+            put("profileId", state.secondaryProfileId ?: JSONObject.NULL)
+            put("fileCount", state.secondaryScannedCount)
+            put("totalBytes", state.secondaryScannedTotalBytes)
+            put("isScanning", state.secondaryScanning)
+            put("filesVersion", state.secondaryFilesVersion)
+        })
+        root.put("localEmptyDirs", JSONArray(state.localEmptyDirs))
+        root.put("secondaryEmptyDirs", JSONArray(state.secondaryEmptyDirs))
+        root.put("remoteEmptyDirs", JSONArray(state.remoteEmptyDirs))
+        root.put("localOpStatus", JSONObject().apply {
+            put("active", state.localOpActive)
+            put("message", state.localOpMessage)
+            put("done", state.localOpDone)
+            put("total", state.localOpTotal)
+        })
+        root.put("configFilePath", state.configFilePath)
         return root.toString()
     }
 
@@ -5437,11 +6072,15 @@ class SyncBridgeEngine(private val appContext: Context) {
         directPool.trimIdle(if (aggressive) 0L else 8L * 1024L * 1024L)
         if (aggressive) {
             safEngine?.clearCaches()
+            secondarySafEngine?.clearCaches()
         }
     }
 
     fun destroy() {
         scanGeneration.incrementAndGet()
+        secondaryScanGen.incrementAndGet()
+        localOpCancelled.set(true)
+        localOpJob?.cancel()
         duplicateScanJob?.cancel()
         manualDedupeJob?.cancel()
         p2pNode.shutdown()
