@@ -163,6 +163,18 @@ class MainActivity : ComponentActivity() {
             }
         })
 
+        engine.onRuleTreeEvent = { eventJson ->
+            runOnUiThread {
+                if (::webView.isInitialized && !isDestroyed) {
+                    val quoted = JSONObject.quote(eventJson)
+                    webView.evaluateJavascript(
+                        "window.__onSyncBridgeRuleTreeEvent && window.__onSyncBridgeRuleTreeEvent($quoted);",
+                        null
+                    )
+                }
+            }
+        }
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 engine.uiState.collect { state ->
@@ -632,6 +644,41 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface
         fun saveConfigFileJson(json: String): Boolean = engine.saveConfigFileJson(json)
+
+        @JavascriptInterface
+        fun listLocalStorageRootsJson(): String = engine.listLocalStorageRootsJson()
+
+        @JavascriptInterface
+        fun listLocalStorageChildrenJson(rootId: String, relativePath: String): String =
+            engine.listLocalStorageChildrenJson(rootId, relativePath)
+
+        @JavascriptInterface
+        fun createLocalStorageDirJson(rootId: String, parentPath: String, name: String): String =
+            engine.createLocalStorageDirJson(rootId, parentPath, name)
+
+        @JavascriptInterface
+        fun requestRemoteStorageRoots(requestId: String) {
+            engine.requestRemoteStorageRoots(requestId)
+        }
+
+        @JavascriptInterface
+        fun requestRemoteStorageChildren(requestId: String, rootId: String, relativePath: String) {
+            engine.requestRemoteStorageChildren(requestId, rootId, relativePath)
+        }
+
+        @JavascriptInterface
+        fun requestRemoteCreateStorageDir(requestId: String, rootId: String, parentPath: String, name: String) {
+            engine.requestRemoteCreateStorageDir(requestId, rootId, parentPath, name)
+        }
+
+        @JavascriptInterface
+        fun openLocalStorageRootPath(rootId: String, relativePath: String): Boolean =
+            engine.openLocalStorageRootPath(rootId, relativePath)
+
+        @JavascriptInterface
+        fun requestRemoteStorageSwitch(rootId: String, relativePath: String) {
+            engine.requestRemoteStorageSwitch(rootId, relativePath)
+        }
 
         @JavascriptInterface
         fun rescanActiveFolder() {

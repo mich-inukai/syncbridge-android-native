@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.PowerManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import com.syncbridge.nativeapp.p2p.P2pLanNode
@@ -19,6 +20,7 @@ import com.syncbridge.nativeapp.pipeline.ReceiverWritePipeline
 import com.syncbridge.nativeapp.pipeline.SenderReadPipeline
 import com.syncbridge.nativeapp.pipeline.StagingStatusSnapshot
 import com.syncbridge.nativeapp.pipeline.StorageSafEngine
+import com.syncbridge.nativeapp.pipeline.StorageVolumeBrowser
 import com.syncbridge.nativeapp.protocol.CopyResultSummary
 import com.syncbridge.nativeapp.protocol.CoupledDeviceEntry
 import com.syncbridge.nativeapp.protocol.DeviceRole
@@ -213,6 +215,8 @@ private enum class ActiveControlTransport {
  * - Full JSON snapshot + paginated file slice bridge for 1:1 WebView UI parity.
  */
 class SyncBridgeEngine(private val appContext: Context) {
+    @Volatile
+    var onRuleTreeEvent: ((String) -> Unit)? = null
     private val persistence = LocalPersistence(appContext)
     private val hashCacheDb = SyncHashCacheDb(appContext)
     private val coroutineErrorHandler = CoroutineExceptionHandler { _, t ->
@@ -4170,6 +4174,106 @@ class SyncBridgeEngine(private val appContext: Context) {
                 }
             }
 
+            "sync:list-storage-roots" -> {
+                val requestId = obj.optString("requestId", "")
+                scope.launch {
+                    try {
+                        val hasAll = StorageSafEngine.hasAllFilesAccess(appContext)
+                        val roots = StorageVolumeBrowser.listMountedRoots(appContext)
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:list-storage-roots-ack")
+                            put("requestId", requestId)
+                            put("ok", true)
+                            put("hasAllFilesAccess", hasAll)
+                            put("roots", JSONArray().apply {
+                                for (r in roots) put(r.toJson())
+                            })
+                        })
+                    } catch (t: Throwable) {
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:list-storage-roots-ack")
+                            put("requestId", requestId)
+                            put("ok", false)
+                            put("error", t.message ?: t.javaClass.simpleName)
+                            put("roots", JSONArray())
+                        })
+                    }
+                }
+            }
+
+            "sync:list-storage-roots-ack",
+            "sync:list-storage-children-ack",
+            "sync:create-storage-dir-ack" -> {
+                try {
+                    onRuleTreeEvent?.invoke(obj.toString())
+                } catch (_: Throwable) {
+                }
+            }
+
+            "sync:list-storage-children" -> {
+                val requestId = obj.optString("requestId", "")
+                val rootId = obj.optString("rootId", "primary")
+                val relPath = obj.optString("relativePath", "")
+                scope.launch {
+                    try {
+                        val folders = StorageVolumeBrowser.listChildFolders(appContext, rootId, relPath)
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:list-storage-children-ack")
+                            put("requestId", requestId)
+                            put("ok", true)
+                            put("rootId", rootId)
+                            put("relativePath", relPath)
+                            put("folders", JSONArray().apply {
+                                for (f in folders) put(f.toJson())
+                            })
+                        })
+                    } catch (t: Throwable) {
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:list-storage-children-ack")
+                            put("requestId", requestId)
+                            put("ok", false)
+                            put("rootId", rootId)
+                            put("relativePath", relPath)
+                            put("error", t.message ?: t.javaClass.simpleName)
+                            put("folders", JSONArray())
+                        })
+                    }
+                }
+            }
+
+            "sync:create-storage-dir" -> {
+                val requestId = obj.optString("requestId", "")
+                val rootId = obj.optString("rootId", "primary")
+                val parentPath = obj.optString("parentPath", "")
+                val name = obj.optString("name", "")
+                scope.launch {
+                    try {
+                        val createdRel = StorageVolumeBrowser.createFolder(appContext, rootId, parentPath, name)
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:create-storage-dir-ack")
+                            put("requestId", requestId)
+                            put("ok", true)
+                            put("rootId", rootId)
+                            put("relativePath", createdRel)
+                        })
+                    } catch (t: Throwable) {
+                        sendControl(JSONObject().apply {
+                            put("type", "sync:create-storage-dir-ack")
+                            put("requestId", requestId)
+                            put("ok", false)
+                            put("rootId", rootId)
+                            put("error", t.message ?: t.javaClass.simpleName)
+                        })
+                    }
+                }
+            }
+
+            "sync:switch-storage-root" -> {
+                val rootId = obj.optString("rootId", "primary")
+                val relPath = obj.optString("relativePath", "")
+                openLocalStorageRootPath(rootId, relPath)
+            }
+
             "sync:tree" -> {
                 val fName = obj.optString("folderName", "")
                 val arr = obj.optJSONArray("files") ?: JSONArray()
@@ -5824,6 +5928,144 @@ class SyncBridgeEngine(private val appContext: Context) {
             put("ok", true)
             put("started", true)
         }.toString()
+    }
+
+    fun listLocalStorageRootsJson(): String {
+        return try {
+            StorageVolumeBrowser.rootsToJsonString(appContext)
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("hasAllFilesAccess", StorageSafEngine.hasAllFilesAccess(appContext))
+                put("error", t.message ?: t.javaClass.simpleName)
+                put("roots", JSONArray())
+            }.toString()
+        }
+    }
+
+    fun listLocalStorageChildrenJson(rootId: String, relativePath: String): String {
+        return try {
+            val folders = StorageVolumeBrowser.listChildFolders(appContext, rootId, relativePath)
+            JSONObject().apply {
+                put("ok", true)
+                put("rootId", rootId)
+                put("relativePath", relativePath)
+                put("folders", JSONArray().apply {
+                    for (f in folders) put(f.toJson())
+                })
+            }.toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("rootId", rootId)
+                put("relativePath", relativePath)
+                put("error", t.message ?: t.javaClass.simpleName)
+                put("folders", JSONArray())
+            }.toString()
+        }
+    }
+
+    fun createLocalStorageDirJson(rootId: String, parentPath: String, name: String): String {
+        return try {
+            val createdRel = StorageVolumeBrowser.createFolder(appContext, rootId, parentPath, name)
+            JSONObject().apply {
+                put("ok", true)
+                put("rootId", rootId)
+                put("relativePath", createdRel)
+            }.toString()
+        } catch (t: Throwable) {
+            JSONObject().apply {
+                put("ok", false)
+                put("rootId", rootId)
+                put("error", t.message ?: t.javaClass.simpleName)
+            }.toString()
+        }
+    }
+
+    fun requestRemoteStorageRoots(requestId: String) {
+        val state = _uiState.value
+        if (state.sessionId == null || state.partnerPeer == null) {
+            onRuleTreeEvent?.invoke(JSONObject().apply {
+                put("type", "sync:list-storage-roots-ack")
+                put("requestId", requestId)
+                put("ok", false)
+                put("error", "相手端末と接続されていません")
+                put("roots", JSONArray())
+            }.toString())
+            return
+        }
+        sendControl(JSONObject().apply {
+            put("type", "sync:list-storage-roots")
+            put("requestId", requestId)
+        })
+    }
+
+    fun requestRemoteStorageChildren(requestId: String, rootId: String, relativePath: String) {
+        val state = _uiState.value
+        if (state.sessionId == null || state.partnerPeer == null) {
+            onRuleTreeEvent?.invoke(JSONObject().apply {
+                put("type", "sync:list-storage-children-ack")
+                put("requestId", requestId)
+                put("ok", false)
+                put("rootId", rootId)
+                put("relativePath", relativePath)
+                put("error", "相手端末と接続されていません")
+                put("folders", JSONArray())
+            }.toString())
+            return
+        }
+        sendControl(JSONObject().apply {
+            put("type", "sync:list-storage-children")
+            put("requestId", requestId)
+            put("rootId", rootId)
+            put("relativePath", relativePath)
+        })
+    }
+
+    fun requestRemoteCreateStorageDir(requestId: String, rootId: String, parentPath: String, name: String) {
+        val state = _uiState.value
+        if (state.sessionId == null || state.partnerPeer == null) {
+            onRuleTreeEvent?.invoke(JSONObject().apply {
+                put("type", "sync:create-storage-dir-ack")
+                put("requestId", requestId)
+                put("ok", false)
+                put("rootId", rootId)
+                put("error", "相手端末と接続されていません")
+            }.toString())
+            return
+        }
+        sendControl(JSONObject().apply {
+            put("type", "sync:create-storage-dir")
+            put("requestId", requestId)
+            put("rootId", rootId)
+            put("parentPath", parentPath)
+            put("name", name)
+        })
+    }
+
+    fun openLocalStorageRootPath(rootId: String, relativePath: String): Boolean {
+        val cleanRoot = rootId.trim().ifEmpty { "primary" }
+        val cleanRel = StorageVolumeBrowser.sanitizeRelativePath(relativePath)
+        val dir = StorageVolumeBrowser.resolveRootDirectory(appContext, cleanRoot) ?: return false
+        val target = if (cleanRel.isEmpty()) dir else java.io.File(dir, cleanRel)
+        if (!target.exists() && !target.mkdirs()) return false
+        val docId = "$cleanRoot:$cleanRel"
+        val syntheticUri = DocumentsContract.buildTreeDocumentUri(
+            "com.android.externalstorage.documents",
+            docId
+        )
+        selectFolderUri(syntheticUri, existingProfileId = null)
+        return true
+    }
+
+    fun requestRemoteStorageSwitch(rootId: String, relativePath: String) {
+        val state = _uiState.value
+        if (state.sessionId == null || state.partnerPeer == null) return
+        sendControl(JSONObject().apply {
+            put("type", "sync:switch-storage-root")
+            put("rootId", rootId.trim().ifEmpty { "primary" })
+            put("relativePath", StorageVolumeBrowser.sanitizeRelativePath(relativePath))
+        })
     }
 
     fun loadConfigFileJson(): String = persistence.loadAppConfigFileJson()
