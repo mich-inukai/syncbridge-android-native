@@ -339,6 +339,18 @@ class SyncBridgeEngine(private val appContext: Context) {
     private var lastTelemetrySentAt = 0L
     @Volatile
     private var remoteLaneSnapshots: List<LaneStatusSnapshot> = emptyList()
+    @Volatile
+    private var lastReceiverHeartbeatAtMs: Long = 0L
+    @Volatile
+    private var lastStallProbeSentAtMs: Long = 0L
+    @Volatile
+    private var lastStallWarnLogAtMs: Long = 0L
+    @Volatile
+    private var lastReceiverStallLogAtMs: Long = 0L
+    @Volatile
+    private var stallRecoveryRounds: Int = 0
+    @Volatile
+    private var lastLaneReconnectAttemptAtMs: Long = 0L
 
     private val _uiState = MutableStateFlow(
         SyncUiState(
@@ -403,6 +415,9 @@ class SyncBridgeEngine(private val appContext: Context) {
                     if (elapsedSec >= 2 && (lastStatSampleSec < 0 || elapsedSec - lastStatSampleSec >= 2)) {
                         appendTransferStatSample(elapsedSec)
                     }
+                }
+                if (tick % 4 == 0 && s.isBusy && s.sessionId != null && currentTransferId.isNotEmpty()) {
+                    runTransferStallWatchdog()
                 }
                 if (tick % 6 == 0) {
                     refreshP2pEndpointStatus()
@@ -1257,7 +1272,21 @@ class SyncBridgeEngine(private val appContext: Context) {
                                 )
                             }
                         },
-                        onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "書込エラー ($path): $err") }
+                        onError = { path, err ->
+                            appendLog(
+                                LogLevel.ERROR,
+                                "worker",
+                                if (path.isNotEmpty()) "書込エラー ($path): $err" else "書込警告: $err"
+                            )
+                            if (path.isNotEmpty() && path != "frame-decode" && _uiState.value.role == DeviceRole.RECEIVER) {
+                                sendControlJson(JSONObject().apply {
+                                    put("type", "file:ack")
+                                    put("relativePath", path)
+                                    put("status", "error")
+                                    put("reason", err)
+                                })
+                            }
+                        }
                     )
 
                     txPipeline = SenderReadPipeline(
@@ -1315,7 +1344,35 @@ class SyncBridgeEngine(private val appContext: Context) {
                                 }
                             }
                         },
-                        onError = { path, err -> appendLog(LogLevel.ERROR, "worker", "読込エラー ($path): $err") },
+                        onError = { path, err ->
+                            val isWaitWarn = path.isEmpty() && err.contains("送信待機中")
+                            appendLog(
+                                if (isWaitWarn) LogLevel.WARN else LogLevel.ERROR,
+                                "worker",
+                                if (path.isNotEmpty()) "読込エラー ($path): $err" else if (isWaitWarn) err else "転送エラー: $err"
+                            )
+                            if (path.isNotEmpty() && !err.startsWith("SHA計算タイムアウト")) {
+                                txMismatchFailedPaths.add(path)
+                                ackedPaths.remove(path)
+                                _uiState.update {
+                                    it.copy(
+                                        completedFiles = ackedPaths.size,
+                                        failedFiles = txMismatchFailedPaths.size
+                                    )
+                                }
+                            }
+                        },
+                        onFileForceFailed = { relPath ->
+                            txMismatchFailedPaths.add(relPath)
+                            ackedPaths.remove(relPath)
+                            _uiState.update {
+                                it.copy(
+                                    completedFiles = ackedPaths.size,
+                                    failedFiles = txMismatchFailedPaths.size
+                                )
+                            }
+                            appendLog(LogLevel.ERROR, "sync", "再送信上限に達したため失敗確定: $relPath")
+                        },
                         onAllEnqueued = {
                             appendLog(LogLevel.INFO, "sync", "全ファイル送信・受信ACK確認完了 — 最終検証を実行します")
                             scope.launch { finalizeSenderTransferAfterVerify() }
@@ -2192,6 +2249,12 @@ class SyncBridgeEngine(private val appContext: Context) {
     private fun clearSessionState(phaseLabel: String) {
         lastTreeSentKey = ""
         lastTreeSentAtMs = 0L
+        lastReceiverHeartbeatAtMs = 0L
+        lastStallProbeSentAtMs = 0L
+        lastStallWarnLogAtMs = 0L
+        lastReceiverStallLogAtMs = 0L
+        stallRecoveryRounds = 0
+        lastLaneReconnectAttemptAtMs = 0L
         txPipeline?.cancel()
         rxPipeline?.reset("")
         laneManager.disconnect()
@@ -2457,6 +2520,11 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val transferId = UUID.randomUUID().toString()
                 currentTransferId = transferId
                 transferStartedAt = System.currentTimeMillis()
+                lastReceiverHeartbeatAtMs = transferStartedAt
+                lastStallProbeSentAtMs = 0L
+                lastStallWarnLogAtMs = 0L
+                lastReceiverStallLogAtMs = 0L
+                stallRecoveryRounds = 0
                 resetTransferStats(transferStartedAt)
                 readStartLogged = false
                 ackedPaths.clear()
@@ -3196,6 +3264,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }
 
             "sync:phase" -> {
+                lastReceiverHeartbeatAtMs = System.currentTimeMillis()
                 val phaseInfo = PeerPhaseInfo.fromJson(obj)
                 _uiState.update {
                     it.copy(
@@ -3394,6 +3463,11 @@ class SyncBridgeEngine(private val appContext: Context) {
                 val tid = obj.optString("transferId")
                 currentTransferId = tid
                 transferStartedAt = System.currentTimeMillis()
+                lastReceiverHeartbeatAtMs = transferStartedAt
+                lastStallProbeSentAtMs = 0L
+                lastStallWarnLogAtMs = 0L
+                lastReceiverStallLogAtMs = 0L
+                stallRecoveryRounds = 0
                 resetTransferStats(transferStartedAt)
                 remoteLaneSnapshots = emptyList()
                 writeStartLogged = false
@@ -3427,6 +3501,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }
 
             "sync:flow-control" -> {
+                lastReceiverHeartbeatAtMs = System.currentTimeMillis()
                 txPipeline?.setRemotePaused(obj.optBoolean("paused", false))
                 val remoteWriteBps = if (obj.has("writeBytesPerSec")) obj.optLong("writeBytesPerSec", 0L) else null
                 val remoteWriteUsed = if (obj.has("usedBytes")) obj.optLong("usedBytes", 0L) else null
@@ -3439,6 +3514,66 @@ class SyncBridgeEngine(private val appContext: Context) {
                         bufferCapacityBytes = remoteWriteCap?.takeIf { c -> c > 0L } ?: it.bufferCapacityBytes
                     )
                 }
+            }
+
+            "sync:stall-probe" -> {
+                if (_uiState.value.role != DeviceRole.RECEIVER) return
+                val tid = obj.optString("transferId", currentTransferId)
+                val pipeline = rxPipeline
+                val unpaused = pipeline?.forceRefreshFlowControlAndTrim() == true
+                val evicted = pipeline?.evictStalledIncomingFiles(15_000L) ?: emptyList()
+                val snap = pipeline?.getStallSnapshot()
+                if (snap != null) {
+                    val bufMb = snap.bufferedBytes / (1024L * 1024L)
+                    appendLog(
+                        LogLevel.WARN,
+                        "worker",
+                        "受信側停止プローブ応答: buf=${bufMb}MB stage1=${snap.stage1Files} stage2=${snap.stage2Jobs} sha=${snap.inFlightSha} paused=${snap.paused} heap=${snap.heapPct}% idle=${snap.idleMs / 1000L}s unpaused=$unpaused evicted=${evicted.size} stream=${snap.activeStreamKey ?: "-"}"
+                    )
+                    if (evicted.isNotEmpty()) {
+                        appendLog(
+                            LogLevel.WARN,
+                            "worker",
+                            "滞留チャンクを破棄し再送信要求しました (${evicted.size}件): ${evicted.take(3).joinToString()}"
+                        )
+                    }
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:stall-report")
+                        put("transferId", tid)
+                        put("bufferedBytes", snap.bufferedBytes)
+                        put("stage1Files", snap.stage1Files)
+                        put("stage2Jobs", snap.stage2Jobs)
+                        put("paused", snap.paused)
+                        put("inFlightSha", snap.inFlightSha)
+                        put("idleMs", snap.idleMs)
+                        put("heapPct", snap.heapPct)
+                        put("activeStreamKey", snap.activeStreamKey ?: "")
+                        put("evictedCount", evicted.size)
+                        put("unpaused", unpaused)
+                    })
+                }
+            }
+
+            "sync:stall-report" -> {
+                if (_uiState.value.role != DeviceRole.SENDER) return
+                lastReceiverHeartbeatAtMs = System.currentTimeMillis()
+                val remotePaused = obj.optBoolean("paused", false)
+                txPipeline?.setRemotePaused(remotePaused)
+                val bufMb = obj.optLong("bufferedBytes", 0L) / (1024L * 1024L)
+                val stage1 = obj.optInt("stage1Files", 0)
+                val stage2 = obj.optInt("stage2Jobs", 0)
+                val shaCnt = obj.optInt("inFlightSha", 0)
+                val heapPct = obj.optInt("heapPct", 0)
+                val idleSec = obj.optLong("idleMs", 0L) / 1000L
+                val evictedCnt = obj.optInt("evictedCount", 0)
+                val unpaused = obj.optBoolean("unpaused", false)
+                val activeStream = obj.optString("activeStreamKey", "")
+                _uiState.update { it.copy(writePaused = remotePaused) }
+                appendLog(
+                    LogLevel.WARN,
+                    "sync",
+                    "受信側診断: buf=${bufMb}MB stage1=${stage1} stage2=${stage2} sha=${shaCnt} paused=${remotePaused} heap=${heapPct}% idle=${idleSec}s unpaused=${unpaused} evicted=${evictedCnt} stream=${activeStream.ifEmpty { "-" }}"
+                )
             }
 
             "sync:telemetry" -> {
@@ -3539,6 +3674,7 @@ class SyncBridgeEngine(private val appContext: Context) {
             }
 
             "sync:verify-result" -> {
+                lastReceiverHeartbeatAtMs = System.currentTimeMillis()
                 val reqId = obj.optString("requestId")
                 val verified = obj.optJSONArray("verifiedPaths") ?: JSONArray()
                 val failed = obj.optJSONArray("failedItems") ?: JSONArray()
@@ -3699,8 +3835,154 @@ class SyncBridgeEngine(private val appContext: Context) {
         }
     }
 
+    private fun runTransferStallWatchdog() {
+        val state = _uiState.value
+        val sid = state.sessionId ?: return
+        val tid = currentTransferId
+        if (!state.isBusy || tid.isEmpty() || state.progressPhase != "transferring") return
+        val now = System.currentTimeMillis()
+
+        if (state.role == DeviceRole.SENDER) {
+            val pipeline = txPipeline ?: return
+            val snap = pipeline.getStallSnapshot()
+            val openLanes = laneManager.openLaneCount()
+
+            if (openLanes == 0 && (now - lastLaneReconnectAttemptAtMs) >= 8_000L) {
+                lastLaneReconnectAttemptAtMs = now
+                val laneBase = when (activeControlTransport) {
+                    ActiveControlTransport.P2P_CLIENT -> {
+                        val h = activeP2pTargetHost ?: state.partnerPeer?.host
+                        val pt = activeP2pTargetPort ?: state.partnerPeer?.port
+                        if (isValidWsHostPort(h, pt)) "ws://${h!!.trim()}:$pt" else ""
+                    }
+                    ActiveControlTransport.RELAY -> toWsBase(state.serverUrl)
+                    else -> ""
+                }
+                if (laneBase.startsWith("ws://") || laneBase.startsWith("wss://")) {
+                    appendLog(LogLevel.WARN, "ws", "データレーンが全断のため自動再接続を試行します: $laneBase")
+                    laneManager.connect(laneBase, sid, deviceId)
+                } else {
+                    appendLog(LogLevel.WARN, "ws", "データレーンが全断です（接続先待機中 / transport=${activeControlTransport.name}）")
+                }
+            }
+
+            if (snap.remotePaused && snap.pausedForMs >= 6_000L) {
+                if (now - lastStallProbeSentAtMs >= 6_000L) {
+                    lastStallProbeSentAtMs = now
+                    appendLog(
+                        LogLevel.WARN,
+                        "sync",
+                        "受信側の一時停止が ${snap.pausedForMs / 1000L}秒継続しているため診断プローブを送信します (unresolved=${snap.unresolvedCount})"
+                    )
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:stall-probe")
+                        put("transferId", tid)
+                    })
+                }
+                if (snap.pausedForMs >= 18_000L) {
+                    pipeline.forceUnpause()
+                    _uiState.update { it.copy(writePaused = false) }
+                    appendLog(
+                        LogLevel.WARN,
+                        "sync",
+                        "受信側一時停止が18秒以上継続したため一時停止を自動解除して復旧を試行します"
+                    )
+                }
+            }
+
+            val stalledProgress = snap.idleSinceProgressMs >= 10_000L
+            val stalledAck = snap.idleSinceAckMs >= 12_000L
+            if ((stalledProgress || stalledAck) && snap.unresolvedCount > 0) {
+                if (now - lastStallWarnLogAtMs >= 8_000L) {
+                    lastStallWarnLogAtMs = now
+                    val sample = snap.sampleUnresolvedPaths.joinToString()
+                    appendLog(
+                        LogLevel.WARN,
+                        "sync",
+                        "転送停滞を検出: progressIdle=${snap.idleSinceProgressMs / 1000L}s ackIdle=${snap.idleSinceAckMs / 1000L}s paused=${snap.remotePaused} lanes=${openLanes} queuedRead=${snap.queuedReadBytes / 1024L}KB pending=${snap.pendingFileCount} reading=${snap.activeReadingCount} unresolved=${snap.unresolvedCount} sample=[$sample]"
+                    )
+                }
+                if (now - lastStallProbeSentAtMs >= 8_000L) {
+                    lastStallProbeSentAtMs = now
+                    sendControlJson(JSONObject().apply {
+                        put("type", "sync:stall-probe")
+                        put("transferId", tid)
+                    })
+                }
+            }
+
+            if (snap.pendingFileCount == 0 &&
+                snap.activeReadingCount == 0 &&
+                snap.queuedReadBytes == 0L &&
+                snap.unresolvedCount > 0 &&
+                snap.idleSinceAckMs >= 14_000L
+            ) {
+                if (stallRecoveryRounds < 3) {
+                    stallRecoveryRounds++
+                    val (retried, failed) = pipeline.reenqueueUnresolvedFiles(maxCount = 64)
+                    appendLog(
+                        LogLevel.WARN,
+                        "sync",
+                        "ACK未着ファイルの自動復旧を実行 (#${stallRecoveryRounds}/3): 再送信=${retried.size}件 / 失敗確定=${failed.size}件"
+                    )
+                }
+            }
+
+            val rxSilentMs = if (lastReceiverHeartbeatAtMs > 0L) now - lastReceiverHeartbeatAtMs else now - transferStartedAt
+            if (snap.idleSinceAckMs >= 45_000L && rxSilentMs >= 25_000L && snap.unresolvedCount > 0) {
+                appendLog(
+                    LogLevel.ERROR,
+                    "sync",
+                    "受信側の応答停止を検出したため転送を安全に中断します (ackIdle=${snap.idleSinceAckMs / 1000L}s, rxSilent=${rxSilentMs / 1000L}s, unresolved=${snap.unresolvedCount})"
+                )
+                pipeline.cancel()
+                SyncForegroundService.stop(appContext)
+                finalizeTransferStats(now)
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        localActivePaths = emptyList(),
+                        progressPhase = "error",
+                        phase = "受信側応答停止（自動中断）"
+                    )
+                }
+            }
+        } else if (state.role == DeviceRole.RECEIVER) {
+            val pipeline = rxPipeline ?: return
+            val snap = pipeline.getStallSnapshot()
+            if (snap.paused && snap.stage2Jobs == 0 && snap.idleMs >= 4_000L) {
+                val unpaused = pipeline.forceRefreshFlowControlAndTrim()
+                appendLog(
+                    LogLevel.WARN,
+                    "worker",
+                    "受信側の待機ロック状態を検出したためバッファ解放とフロー制御再通知を実行しました (unpaused=$unpaused, heap=${snap.heapPct}%, stage1=${snap.stage1Files})"
+                )
+            }
+            if (snap.stage1Files > 0 && snap.idleMs >= 15_000L) {
+                val evicted = pipeline.evictStalledIncomingFiles(15_000L)
+                if (evicted.isNotEmpty()) {
+                    appendLog(
+                        LogLevel.WARN,
+                        "worker",
+                        "受信側で滞留した未完了ファイルを破棄し再送信を要求しました (${evicted.size}件): ${evicted.take(3).joinToString()}"
+                    )
+                }
+            }
+            if (snap.idleMs >= 20_000L && now - lastReceiverStallLogAtMs >= 15_000L) {
+                lastReceiverStallLogAtMs = now
+                val bufMb = snap.bufferedBytes / (1024L * 1024L)
+                appendLog(
+                    LogLevel.WARN,
+                    "worker",
+                    "受信停滞を検出: buf=${bufMb}MB stage1=${snap.stage1Files} stage2=${snap.stage2Jobs} sha=${snap.inFlightSha} paused=${snap.paused} heap=${snap.heapPct}% idle=${snap.idleMs / 1000L}s stream=${snap.activeStreamKey ?: "-"}"
+                )
+            }
+        }
+    }
+
     private fun handleSenderAckItem(relPath: String, status: String) {
         if (relPath.isEmpty()) return
+        lastReceiverHeartbeatAtMs = System.currentTimeMillis()
         when (status) {
             "hash_mismatch" -> {
                 ackedPaths.remove(relPath)

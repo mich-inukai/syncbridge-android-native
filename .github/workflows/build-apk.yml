@@ -91,6 +91,6 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: syncbridge-apk-753252e5e0be
+          name: syncbridge-apk-fc71801f1d3b
           path: apk-output/
           if-no-files-found: error

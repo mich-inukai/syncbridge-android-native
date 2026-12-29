@@ -233,6 +233,30 @@ data class WrittenFileInfo(
     val sourceHash: String?
 )
 
+data class ReceiverStallSnapshot(
+    val bufferedBytes: Long,
+    val stage1Files: Int,
+    val stage2Jobs: Int,
+    val paused: Boolean,
+    val inFlightSha: Int,
+    val idleMs: Long,
+    val activeStreamKey: String?,
+    val heapPct: Int
+)
+
+data class SenderStallSnapshot(
+    val remotePaused: Boolean,
+    val pausedForMs: Long,
+    val idleSinceProgressMs: Long,
+    val idleSinceAckMs: Long,
+    val queuedReadBytes: Long,
+    val pendingFileCount: Int,
+    val activeReadingCount: Int,
+    val unresolvedCount: Int,
+    val readerFinished: Boolean,
+    val sampleUnresolvedPaths: List<String>
+)
+
 /**
  * Receiver Producer-Consumer Pipeline:
  * - Producer (2 shared network lane threads -> Stage 1 lock): reorders chunks per file and coalesces
@@ -273,7 +297,8 @@ class ReceiverWritePipeline(
         val totalSize: Long,
         val totalChunks: Int,
         val lastModified: Long,
-        var sourceHash: String?
+        var sourceHash: String?,
+        var lastChunkAtMs: Long = System.currentTimeMillis()
     ) {
         val chunks = HashMap<Int, PooledDirectBuffer>()
         var nextChunkToCoalesce = 0
@@ -342,6 +367,9 @@ class ReceiverWritePipeline(
     private val pendingWrittenBatch = ArrayList<WrittenFileInfo>(32)
     private var lastWrittenBatchFlushMs = 0L
     private var lastFlowEmitMs = 0L
+    private var lastIdleFlowRetryMs = 0L
+    private val failedStreamKeys = ConcurrentHashMap.newKeySet<String>()
+    private val lastActivityAtMs = AtomicLong(System.currentTimeMillis())
 
     @Volatile
     private var activeTransferId: String = ""
@@ -358,6 +386,84 @@ class ReceiverWritePipeline(
     fun getBufferedBytes(): Long = stage1BufferedBytes.get() + stage2InFlightBytes.get()
 
     fun isWritePaused(): Boolean = writePaused.get()
+
+    fun getStallSnapshot(): ReceiverStallSnapshot {
+        val now = System.currentTimeMillis()
+        val rt = Runtime.getRuntime()
+        val maxHeap = rt.maxMemory()
+        val heapPct = if (maxHeap > 0L && maxHeap != Long.MAX_VALUE) {
+            (((rt.totalMemory() - rt.freeMemory()) * 100L) / maxHeap).toInt().coerceIn(0, 100)
+        } else 0
+        val stage1Count: Int
+        val streamKey: String?
+        synchronized(stage1Lock) {
+            stage1Count = incomingFiles.size
+            streamKey = activeStreamingKey
+        }
+        return ReceiverStallSnapshot(
+            bufferedBytes = stage1BufferedBytes.get() + stage2InFlightBytes.get(),
+            stage1Files = stage1Count,
+            stage2Jobs = stage2JobCount.get(),
+            paused = writePaused.get(),
+            inFlightSha = inFlightVerifications.get(),
+            idleMs = (now - lastActivityAtMs.get()).coerceAtLeast(0L),
+            activeStreamKey = streamKey,
+            heapPct = heapPct
+        )
+    }
+
+    fun forceRefreshFlowControlAndTrim(): Boolean {
+        bufferPool.trimIdle(4L * 1024L * 1024L)
+        if (isHeapPressureHigh(0.82)) {
+            System.gc()
+        }
+        val wasPaused = writePaused.get()
+        synchronized(stage1Lock) {
+            pumpStage1ToStage2Locked()
+        }
+        emitFlowControl(force = true)
+        return wasPaused && !writePaused.get()
+    }
+
+    fun evictStalledIncomingFiles(olderThanMs: Long = 15_000L): List<String> {
+        val now = System.currentTimeMillis()
+        val evicted = ArrayList<IncomingFile>()
+        synchronized(stage1Lock) {
+            val iter = incomingFiles.entries.iterator()
+            while (iter.hasNext()) {
+                val (key, entry) = iter.next()
+                if (now - entry.lastChunkAtMs >= olderThanMs) {
+                    for (buf in entry.chunks.values) buf.release()
+                    entry.chunks.clear()
+                    stage1BufferedBytes.addAndGet(-entry.bufferedBytes)
+                    entry.bufferedBytes = 0L
+                    if (activeStreamingKey == key) {
+                        activeStreamingKey = null
+                        writerWaitingForStreamChunk.set(false)
+                    }
+                    evicted.add(entry)
+                    iter.remove()
+                }
+            }
+            if (evicted.isNotEmpty()) {
+                pumpStage1ToStage2Locked()
+            }
+        }
+        if (evicted.isNotEmpty()) {
+            lastActivityAtMs.set(now)
+            emitFlowControl(force = true)
+            for (entry in evicted) {
+                if (entry.streamOpened) {
+                    try {
+                        safEngine.deleteRelativeFile(entry.relativePath)
+                    } catch (_: Throwable) {
+                    }
+                }
+                onHashMismatch(entry.transferId, entry.relativePath, entry.sourceHash ?: "", "")
+            }
+        }
+        return evicted.map { it.relativePath }
+    }
 
     fun consumeVerifiedHash(relativePath: String): Pair<Long, String>? =
         verifiedWrittenHashes.remove(relativePath)
@@ -430,10 +536,14 @@ class ReceiverWritePipeline(
             pendingWrittenBatch.clear()
         }
         verifiedWrittenHashes.clear()
+        failedStreamKeys.clear()
         stage2InFlightBytes.set(0L)
         stage2JobCount.set(0)
         totalWrittenBytes.set(0L)
-        windowStartMs.set(System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        lastActivityAtMs.set(now)
+        lastIdleFlowRetryMs = now
+        windowStartMs.set(now)
         windowBytes.set(0L)
         lastProgressEmitMs.set(0L)
         pendingProgressDelta.set(0L)
@@ -485,7 +595,9 @@ class ReceiverWritePipeline(
         }
         if (frames.isEmpty()) return
 
+        lastActivityAtMs.set(System.currentTimeMillis())
         synchronized(stage1Lock) {
+            val now = System.currentTimeMillis()
             for (item in frames) {
                 val h = item.header
                 if (activeTransferId.isNotEmpty() && h.transferId != activeTransferId) {
@@ -501,9 +613,11 @@ class ReceiverWritePipeline(
                         totalSize = h.totalSize,
                         totalChunks = h.totalChunks.coerceAtLeast(1),
                         lastModified = h.lastModified,
-                        sourceHash = h.sourceHash
+                        sourceHash = h.sourceHash,
+                        lastChunkAtMs = now
                     )
                 }
+                entry.lastChunkAtMs = now
                 if (!h.sourceHash.isNullOrEmpty()) {
                     entry.sourceHash = h.sourceHash
                 }
@@ -705,10 +819,16 @@ class ReceiverWritePipeline(
             hasDeadlockRiskLocked()
         }
         val heapHigh = isHeapPressureHigh(0.78)
+        val heapCritical = isHeapPressureHigh(0.92)
+        if (heapHigh) {
+            bufferPool.trimIdle(4L * 1024L * 1024L)
+        }
 
         val nextPaused = when {
+            // Unblock sender whenever the writer is waiting for a missing chunk or completely idle,
+            // unless JVM heap is truly critical (>= 92%). Prevents permanent paused=true deadlock.
             deadlockNeedsChunk &&
-                !heapHigh &&
+                !heapCritical &&
                 used < WRITE_HARD_SAFETY_CAP_BYTES + 32L * 1024L * 1024L &&
                 stagedFiles < WRITE_PAUSE_MAX_FILES * 2 -> false
             !prev && (heapHigh || used >= WRITE_PAUSE_THRESHOLD_BYTES || stagedFiles >= WRITE_PAUSE_MAX_FILES) -> true
@@ -844,7 +964,30 @@ class ReceiverWritePipeline(
                 try {
                     val job = stage2Queue.poll(60, TimeUnit.MILLISECONDS)
                     if (job == null) {
+                        if (openStreamKey != null && synchronized(stage1Lock) { activeStreamingKey != openStreamKey }) {
+                            try {
+                                openStreamHandle?.close()
+                            } catch (_: Throwable) {
+                            }
+                            openStreamHandle = null
+                            openStreamChannel = null
+                            openStreamKey = null
+                        }
                         flushPendingWrittenBatch()
+                        val nowIdle = System.currentTimeMillis()
+                        if (nowIdle - lastIdleFlowRetryMs >= 900L) {
+                            lastIdleFlowRetryMs = nowIdle
+                            val shouldReEmit = writePaused.get() || synchronized(stage1Lock) {
+                                pumpStage1ToStage2Locked()
+                                incomingFiles.isNotEmpty()
+                            }
+                            if (shouldReEmit && activeTransferId.isNotEmpty()) {
+                                if (isHeapPressureHigh(0.76)) {
+                                    bufferPool.trimIdle(4L * 1024L * 1024L)
+                                }
+                                emitFlowControl(force = true)
+                            }
+                        }
                         continue
                     }
                     when (job) {
@@ -875,6 +1018,7 @@ class ReceiverWritePipeline(
                         }
 
                         is WriteJob.StreamStart -> {
+                            failedStreamKeys.remove(job.fileKey)
                             try {
                                 openStreamHandle?.close()
                             } catch (_: Throwable) {
@@ -888,6 +1032,7 @@ class ReceiverWritePipeline(
                                 openStreamChannel = ch
                                 openStreamKey = job.fileKey
                             } catch (t: Throwable) {
+                                failedStreamKeys.add(job.fileKey)
                                 onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ストリーム作成失敗"}")
                             }
                         }
@@ -895,12 +1040,13 @@ class ReceiverWritePipeline(
                         is WriteJob.StreamBlock -> {
                             try {
                                 val ch = if (openStreamKey == job.fileKey) openStreamChannel else null
+                                val streamFailed = failedStreamKeys.contains(job.fileKey)
                                 if (ch != null) {
                                     while (job.buffer.buffer.hasRemaining()) {
                                         ch.write(job.buffer.buffer)
                                     }
+                                    recordWrittenBytes(job.blockBytes, job.relativePath, forceEmit = job.isLast || stage2Queue.isEmpty())
                                 }
-                                recordWrittenBytes(job.blockBytes, job.relativePath, forceEmit = job.isLast || stage2Queue.isEmpty())
                                 if (job.isLast) {
                                     try {
                                         openStreamHandle?.close()
@@ -910,14 +1056,21 @@ class ReceiverWritePipeline(
                                     openStreamChannel = null
                                     openStreamKey = null
                                     writerWaitingForStreamChunk.set(false)
-                                    val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
-                                    enqueueHotVerify(
-                                        transferId = job.transferId,
-                                        relativePath = job.relativePath,
-                                        expectedSize = job.totalFileSize,
-                                        expectedHash = job.sourceHash,
-                                        effectiveMtime = effectiveMtime
-                                    )
+                                    if (streamFailed || ch == null) {
+                                        failedStreamKeys.remove(job.fileKey)
+                                        if (!streamFailed) {
+                                            onError(job.relativePath, "ストリーム書き込み先ハンドルが閉じていました")
+                                        }
+                                    } else {
+                                        val effectiveMtime = safEngine.preserveLastModified(job.relativePath, job.lastModified)
+                                        enqueueHotVerify(
+                                            transferId = job.transferId,
+                                            relativePath = job.relativePath,
+                                            expectedSize = job.totalFileSize,
+                                            expectedHash = job.sourceHash,
+                                            effectiveMtime = effectiveMtime
+                                        )
+                                    }
                                 } else {
                                     writerWaitingForStreamChunk.set(stage2Queue.isEmpty())
                                 }
@@ -929,6 +1082,7 @@ class ReceiverWritePipeline(
                                 openStreamHandle = null
                                 openStreamChannel = null
                                 openStreamKey = null
+                                failedStreamKeys.add(job.fileKey)
                                 onError(job.relativePath, "${t.javaClass.simpleName}: ${t.message ?: "ブロック書き込み失敗"}")
                             } finally {
                                 job.buffer.release()
@@ -967,6 +1121,7 @@ class ReceiverWritePipeline(
         val wBytes = windowBytes.addAndGet(delta)
         val pendingDelta = pendingProgressDelta.addAndGet(delta)
         val now = System.currentTimeMillis()
+        lastActivityAtMs.set(now)
         val elapsed = (now - windowStartMs.get()).coerceAtLeast(100L)
         val bps = (wBytes * 1000L) / elapsed
         if (elapsed >= 2000L) {
@@ -1010,7 +1165,8 @@ class SenderReadPipeline(
     private val onProgress: (deltaBytes: Long, netSendBps: Long, readBps: Long, readQueueBytes: Long, currentFile: String) -> Unit,
     private val onHashComputed: (relPath: String, sha256: String) -> Unit,
     private val onError: (String, String) -> Unit,
-    private val onAllEnqueued: () -> Unit
+    private val onAllEnqueued: () -> Unit,
+    private val onFileForceFailed: (String) -> Unit = {}
 ) {
     companion object {
         const val READER_WORKERS = 3
@@ -1058,6 +1214,9 @@ class SenderReadPipeline(
     private val queuedReadBytes = AtomicLong(0L)
     private val totalReadBytes = AtomicLong(0L)
     private val remotePaused = AtomicBoolean(false)
+    private val pausedSinceMs = AtomicLong(0L)
+    private val lastSendProgressAtMs = AtomicLong(System.currentTimeMillis())
+    private val lastAckAtMs = AtomicLong(System.currentTimeMillis())
     private val cancelled = AtomicBoolean(false)
     private val shutDown = AtomicBoolean(false)
     private val readerFinished = AtomicBoolean(false)
@@ -1066,7 +1225,63 @@ class SenderReadPipeline(
     private val currentReadBps = AtomicLong(0L)
 
     fun setRemotePaused(paused: Boolean) {
-        remotePaused.set(paused)
+        val prev = remotePaused.getAndSet(paused)
+        if (paused && !prev) {
+            pausedSinceMs.set(System.currentTimeMillis())
+        } else if (!paused) {
+            pausedSinceMs.set(0L)
+        }
+    }
+
+    fun forceUnpause() {
+        remotePaused.set(false)
+        pausedSinceMs.set(0L)
+    }
+
+    fun getStallSnapshot(): SenderStallSnapshot {
+        val now = System.currentTimeMillis()
+        val pausedAt = pausedSinceMs.get()
+        return SenderStallSnapshot(
+            remotePaused = remotePaused.get(),
+            pausedForMs = if (remotePaused.get() && pausedAt > 0L) (now - pausedAt).coerceAtLeast(0L) else 0L,
+            idleSinceProgressMs = (now - lastSendProgressAtMs.get()).coerceAtLeast(0L),
+            idleSinceAckMs = (now - lastAckAtMs.get()).coerceAtLeast(0L),
+            queuedReadBytes = queuedReadBytes.get(),
+            pendingFileCount = pendingFileQueue.size,
+            activeReadingCount = activeReadingFiles.get(),
+            unresolvedCount = unresolvedPaths.size,
+            readerFinished = readerFinished.get(),
+            sampleUnresolvedPaths = unresolvedPaths.take(5)
+        )
+    }
+
+    fun reenqueueUnresolvedFiles(maxCount: Int = 64): Pair<List<String>, List<String>> {
+        if (cancelled.get() || shutDown.get()) return emptyList<String>() to emptyList()
+        val retried = ArrayList<String>()
+        val permanentlyFailed = ArrayList<String>()
+        for (relPath in unresolvedPaths.toList()) {
+            if (retried.size >= maxCount) break
+            val meta = activeMetaByPath[relPath]
+            if (meta == null) {
+                unresolvedPaths.remove(relPath)
+                permanentlyFailed.add(relPath)
+                continue
+            }
+            val attempt = perFileRetryCounts.compute(relPath) { _, prev -> (prev ?: 0) + 1 } ?: 1
+            if (attempt > MAX_HASH_MISMATCH_RETRIES) {
+                unresolvedPaths.remove(relPath)
+                permanentlyFailed.add(relPath)
+                onFileForceFailed(relPath)
+                continue
+            }
+            hashMismatchRetryCount.incrementAndGet()
+            pendingFileQueue.offer(meta)
+            retried.add(relPath)
+        }
+        val now = System.currentTimeMillis()
+        lastAckAtMs.set(now)
+        lastSendProgressAtMs.set(now)
+        return retried to permanentlyFailed
     }
 
     fun getQueuedReadBytes(): Long = queuedReadBytes.get()
@@ -1076,15 +1291,18 @@ class SenderReadPipeline(
     fun getHashMismatchRetryCount(): Int = hashMismatchRetryCount.get()
 
     fun markFileAcked(relativePath: String) {
+        lastAckAtMs.set(System.currentTimeMillis())
         unresolvedPaths.remove(relativePath)
     }
 
     fun markFileFailed(relativePath: String) {
+        lastAckAtMs.set(System.currentTimeMillis())
         unresolvedPaths.remove(relativePath)
     }
 
     fun retryHashMismatch(relativePath: String): Boolean {
         if (cancelled.get() || shutDown.get()) return false
+        lastAckAtMs.set(System.currentTimeMillis())
         val meta = activeMetaByPath[relativePath] ?: return false
         val attempt = perFileRetryCounts.compute(relativePath) { _, prev -> (prev ?: 0) + 1 } ?: 1
         if (attempt > MAX_HASH_MISMATCH_RETRIES) {
@@ -1104,8 +1322,12 @@ class SenderReadPipeline(
         cancelled.set(false)
         readerFinished.set(false)
         remotePaused.set(false)
+        pausedSinceMs.set(0L)
+        val nowStart = System.currentTimeMillis()
+        lastSendProgressAtMs.set(nowStart)
+        lastAckAtMs.set(nowStart)
         totalReadBytes.set(0L)
-        readWindowStartMs.set(System.currentTimeMillis())
+        readWindowStartMs.set(nowStart)
         readWindowBytes.set(0L)
         currentReadBps.set(0L)
         hashMismatchRetryCount.set(0)
@@ -1254,8 +1476,9 @@ class SenderReadPipeline(
             val ready = ArrayList<Pair<ChunkHeader, PooledDirectBuffer>>(batchAccum.size)
             for (item in batchAccum) {
                 val sha = try {
-                    if (!cancelled.get()) item.shaFuture.get() else ""
-                } catch (_: Throwable) {
+                    if (!cancelled.get()) item.shaFuture.get(60, TimeUnit.SECONDS) else ""
+                } catch (t: Throwable) {
+                    onError(item.meta.relativePath, "SHA計算タイムアウト/例外 (${t.javaClass.simpleName})")
                     ""
                 }
                 val hdr = ChunkHeader(
@@ -1346,7 +1569,12 @@ class SenderReadPipeline(
                             val isLast = chunkIndex == totalChunks - 1
                             val shaFuture = submitStreamChunkHashAsync(meta.relativePath, digest, pooled, isLast)
                             val computedHash = if (isLast) {
-                                try { shaFuture.get() } catch (_: Throwable) { null }
+                                try {
+                                    shaFuture.get(60, TimeUnit.SECONDS)
+                                } catch (t: Throwable) {
+                                    onError(meta.relativePath, "SHA計算タイムアウト/例外 (${t.javaClass.simpleName})")
+                                    null
+                                }
                             } else null
 
                             val hdr = ChunkHeader(
@@ -1420,6 +1648,8 @@ class SenderReadPipeline(
                         Thread.sleep(40L)
                         SyncBinaryCodec.encodeBatch(job.items.map { it.first to it.second.buffer })
                     }
+                    var sendWaitMs = 0L
+                    var lastSendWarnMs = 0L
                     while (!cancelled.get() && !shutDown.get()) {
                         if (remotePaused.get()) {
                             Thread.sleep(20)
@@ -1428,6 +1658,7 @@ class SenderReadPipeline(
                         if (laneManager.sendOnBestLane(frame, laneIdx)) {
                             winBytes += job.byteLen
                             val now = System.currentTimeMillis()
+                            lastSendProgressAtMs.set(now)
                             val elapsed = (now - winStart).coerceAtLeast(100L)
                             val bps = (winBytes * 1000L) / elapsed
                             if (elapsed >= 2000L) {
@@ -1443,6 +1674,12 @@ class SenderReadPipeline(
                                 lastName
                             )
                             break
+                        }
+                        sendWaitMs += 10L
+                        if (sendWaitMs - lastSendWarnMs >= 5_000L) {
+                            lastSendWarnMs = sendWaitMs
+                            val lastName = job.items.lastOrNull()?.first?.relativePath ?: ""
+                            onError("", "データレーン送信待機中 (${sendWaitMs / 1000L}秒 / lane=$laneIdx / open=${laneManager.openLaneCount()} / file=$lastName)")
                         }
                         Thread.sleep(10)
                     }
